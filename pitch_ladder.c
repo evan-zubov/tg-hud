@@ -1,5 +1,5 @@
 /*
- * evan_zubov_pitch_ladder — a pitch ladder in the goggles' picture, referenced to the aircraft.
+ * evan_zubov_hud — a pitch ladder in the goggles' picture, referenced to the aircraft.
  *
  * The attitude comes from the aircraft, not from the head. On an O4 Air Unit flown by a
  * Betaflight/INAV controller the goggles receive no aircraft attitude from DJI (no gimbal push, no
@@ -36,12 +36,12 @@
 #include "tg.h"
 #include "tg_hub.h"
 #include "tg_status.h"
-#include "tg_evan_zubov_pitch_ladder_contract.h"
+#include "tg_evan_zubov_hud_contract.h"
 
 /* Vendored from the tinkerglass OSD Fonts mod (header-only, no EW or tg.h). */
 #include "osd_fonts/dpf.h"
 
-TG_MOD("evan_zubov_pitch_ladder");
+TG_MOD("evan_zubov_hud");
 
 #define CARD_W TG_PITCH_LADDER_OVERLAY_W
 #define CARD_H TG_PITCH_LADDER_OVERLAY_H
@@ -1178,7 +1178,7 @@ static void *worker(void *arg) {
                 long long t = now_ms();
                 if (t >= next_try) {
                     int st = TG_HUB_OK;
-                    fd = tg_hub_open("evan_zubov_pitch_ladder", NULL, &st);
+                    fd = tg_hub_open("evan_zubov_hud", NULL, &st);
                     if (fd < 0) {
                         next_try = t + RETRY_MS;
                         if (st != last_open) {

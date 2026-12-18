@@ -3,7 +3,7 @@
   "schema": 3,
   "platforms": { "zv902": "1.0.1600" },
   "sdk": "^1.2.0",
-  "id": "evan_zubov_pitch_ladder",
+  "id": "evan_zubov_hud",
   "name": "Pitch Ladder",
   "version": "1.16.1",
   "summary": "An aircraft-referenced, HUD-style pitch ladder over DJI's picture: 10° rungs, dashed below the horizon, degree labels and roll.",

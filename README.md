@@ -1,4 +1,4 @@
-# TinkerGlass HUD — Pitch Ladder (`evan_zubov_pitch_ladder`)
+# TinkerGlass HUD — Pitch Ladder (`evan_zubov_hud`)
 
 A standalone [tinkerglass](https://github.com/tinkerglass-org/tinkerglass) mod: an
 aircraft-referenced, HUD-style pitch ladder drawn over DJI Goggles 3 video.
@@ -6,7 +6,7 @@ aircraft-referenced, HUD-style pitch ladder drawn over DJI Goggles 3 video.
 The mod is ported from the built-in `pitch_ladder` mod in
 [tinkerglass](https://github.com/tinkerglass-org/tinkerglass) into a standalone repository
 following [tinkerglass-mod-template](https://github.com/tinkerglass-org/tinkerglass-mod-template).
-Its mod ID is `evan_zubov_pitch_ladder` (the `<owner>_<name>` convention for third-party
+Its mod ID is `evan_zubov_hud` (the `<owner>_<name>` convention for third-party
 mods avoids colliding with the built-in `pitch_ladder` mod).
 
 ## What it does
@@ -71,8 +71,8 @@ git clone https://github.com/tinkerglass-org/tinkerglass
 git clone https://github.com/evan-zubov/tg-hud tinkerglass/mods-external/tg-hud
 cd tinkerglass && pnpm install
 ./tg dev build
-./tg dev push evan_zubov_pitch_ladder
-./tg logs -f --mod evan_zubov_pitch_ladder
+./tg dev push evan_zubov_hud
+./tg logs -f --mod evan_zubov_hud
 ```
 
 The checkout's `mod.json` is picked up automatically from `mods-external/` regardless of
@@ -83,7 +83,7 @@ maturity. To build the standalone release archive:
 # → out/tinkerglass-mod.zip
 ```
 
-`gen/tg_evan_zubov_pitch_ladder_contract.h` is generated from `contract.json` by
+`gen/tg_evan_zubov_hud_contract.h` is generated from `contract.json` by
 `./tg dev build` / `./tg dev pack` and committed here.
 
 ## Repository layout
@@ -91,7 +91,7 @@ maturity. To build the standalone release archive:
 ```text
 mod.json                              # schema 3 standalone manifest
 contract.json                         # mod-specific constants
-gen/tg_evan_zubov_pitch_ladder_contract.h  # generated from contract.json
+gen/tg_evan_zubov_hud_contract.h      # generated from contract.json
 pitch_ladder.c                        # preload library source
 osd_fonts/dpf.h                       # vendored header-only DPF reader from tinkerglass
 .github/workflows/ci.yml              # tinkerglass reusable mod-build / mod-release CI
