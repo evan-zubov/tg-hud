@@ -37,6 +37,10 @@ mods avoids colliding with the built-in `pitch_ladder` mod).
   built-in seven-segment vector digits. Colour matching with the flight controller's OSD is
   intentionally not coupled to other mods for now.
 
+The overlay is rendered every frame (`frame_ms = 16`, about 60 Hz), and the pitch/roll
+attitude is linearly interpolated between source updates (OSD readout or head-IMU samples)
+so the ladder position updates smoothly on every rendered frame.
+
 The picture is a real composited overlay card published through the official
 `core.display` overlay-file mechanism (`run/display/overlay` in `tg_popup.h` format while
 holding `flock(LOCK_EX)` on `run/display/overlay.lock`) and disappears while a DJI menu,

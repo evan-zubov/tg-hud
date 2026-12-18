@@ -52,7 +52,6 @@ TG_MOD("evan_zubov_hud");
 #define CARD_X ((TG_SCREEN_W - CARD_W) / 2)
 #define CARD_Y ((TG_SCREEN_H - CARD_H) / 2)
 #define FRAME_MS TG_PITCH_LADDER_FRAME_MS
-#define SMOOTH_MS TG_PITCH_LADDER_SMOOTH_MS
 #define STALE_US ((uint64_t)TG_PITCH_LADDER_STALE_MS * 1000u)
 #define OSD_STALE_US 3000000u                /* no OSD message for this long: no attitude */
 #define RETRY_MS TG_PITCH_LADDER_HUB_RETRY_MS
@@ -921,6 +920,69 @@ static int aircraft_latest(float *pitch, float *roll, uint64_t *t_us, uint64_t *
     return ok;
 }
 
+/* ---- attitude interpolation ------------------------------------------------- */
+
+/* Attitude updates arrive at the source's rate (the FC OSD readout or the 100 Hz head IMU),
+ * while the overlay is rendered every FRAME_MS. Keep the last two samples and linearly
+ * interpolate between them (with a roll wrap across +/-180 deg), delayed by one sample interval
+ * so the ladder position changes on every rendered frame without overshooting. */
+typedef struct {
+    int valid;
+    uint64_t t0, t1;
+    float p0, r0, p1, r1;
+} attitude_interp;
+
+static void attitude_push(attitude_interp *s, float pitch, float roll, uint64_t t_us) {
+    if (!s->valid) {
+        s->valid = 1;
+        s->t0 = s->t1 = t_us;
+        s->p0 = s->p1 = pitch;
+        s->r0 = s->r1 = roll;
+        return;
+    }
+    if (t_us <= s->t1) {
+        s->p1 = pitch;
+        s->r1 = roll;
+        return;
+    }
+    s->t0 = s->t1;
+    s->p0 = s->p1;
+    s->r0 = s->r1;
+    s->t1 = t_us;
+    s->p1 = pitch;
+    s->r1 = roll;
+    if (s->t1 - s->t0 > 500000u) {      /* a long gap: snap instead of sweeping */
+        s->t0 = s->t1;
+        s->p0 = s->p1;
+        s->r0 = s->r1;
+    }
+}
+
+static void attitude_sample(const attitude_interp *s, uint64_t t_us, float *pitch, float *roll) {
+    if (!s->valid) {
+        *pitch = 0.f;
+        *roll = 0.f;
+        return;
+    }
+    const uint64_t span = s->t1 - s->t0;
+    if (!span) {
+        *pitch = s->p1;
+        *roll = s->r1;
+        return;
+    }
+    float alpha = (float)((double)((int64_t)(t_us - s->t1)) / (double)span);
+    if (alpha < 0.f) alpha = 0.f;
+    if (alpha > 1.f) alpha = 1.f;
+    *pitch = s->p0 + (s->p1 - s->p0) * alpha;
+    float dr = s->r1 - s->r0;
+    while (dr > 180.f) dr -= 360.f;
+    while (dr < -180.f) dr += 360.f;
+    float r = s->r0 + dr * alpha;
+    while (r > 180.f) r -= 360.f;
+    while (r < -180.f) r += 360.f;
+    *roll = r;
+}
+
 /* ---- the worker: attitude source and renderer ------------------------------ */
 
 static void *worker(void *arg) {
@@ -928,8 +990,10 @@ static void *worker(void *arg) {
     int fd = -1, last_open = TG_HUB_OK, last_event = TG_HUB_OK, logged_overlay = 0;
     long long next_try = 0, next_frame = 0;
     uint64_t last_sample = 0;
-    float pitch = 0.f, roll = 0.f;
-    int have = 0, seen_push = 0;
+    attitude_interp att;
+    memset(&att, 0, sizeof att);
+    float raw_pitch = 0.f, raw_roll = 0.f, pitch = 0.f, roll = 0.f;
+    int raw_valid = 0, have = 0, seen_push = 0;
     uint64_t last_debug = 0, lost_since = 0;
 
     status_set(LADDER_WAITING);
@@ -957,23 +1021,19 @@ static void *worker(void *arg) {
                     seen_push = 1;
                     TG_LOG(H, TG_INFO, "aircraft attitude: reading the flight controller's OSD");
                 }
-                if (!have || now - last_sample > 500000) {
-                    pitch = p;
-                    roll = r;
-                    have = 1;
-                } else {
-                    float dt = (float)(now - last_sample) / 1000000.f;
-                    float a = 1.f - expf(-dt * 1000.f / (float)SMOOTH_MS);
-                    float d = r - roll;
-                    while (d > 180.f) d -= 360.f;
-                    while (d < -180.f) d += 360.f;
-                    pitch += (p - pitch) * a;
-                    roll += d * a;
+                uint64_t t_sample = now_us();
+                if (!raw_valid || p != raw_pitch || r != raw_roll) {
+                    raw_pitch = p;
+                    raw_roll = r;
+                    raw_valid = 1;
+                    attitude_push(&att, p, r, t_sample);
                 }
-                last_sample = now;
+                last_sample = t_sample;
+                have = 1;
                 status_set(LADDER_ACTIVE_AIRCRAFT);
                 if (now - last_debug >= 1000000) {
                     last_debug = now;
+                    attitude_sample(&att, t_sample, &pitch, &roll);
                     TG_LOG(H, TG_DEBUG, "aircraft attitude: pitch %+.1f roll %+.1f (OSD %+.1f/%+.1f, %u messages, batt %d%% thr %d%%)",
                            (double)pitch, (double)roll, (double)p, (double)r, osd_n,
                            __atomic_load_n(&g_batt_pct, __ATOMIC_RELAXED),
@@ -982,6 +1042,8 @@ static void *worker(void *arg) {
                 }
             } else {
                 have = 0;
+                raw_valid = 0;
+                att.valid = 0;
                 status_set(LADDER_WAITING);
                 sleep_ms(10);
             }
@@ -1027,6 +1089,8 @@ static void *worker(void *arg) {
                     tg_hub_close(fd);
                     fd = -1;
                     have = 0;
+                    raw_valid = 0;
+                    att.valid = 0;
                     next_try = now_ms() + RETRY_MS;
                     status_set(LADDER_WAITING);
                 }
@@ -1038,20 +1102,9 @@ static void *worker(void *arg) {
                 if (!isfinite(p) || !isfinite(r)) continue;
                 if (__atomic_load_n(&g_flip_roll, __ATOMIC_RELAXED)) r = -r;
                 uint64_t t = now_us();
-                float dt = have ? (float)(t - last_sample) / 1000000.f : 1.f;
+                attitude_push(&att, p, r, t);
                 last_sample = t;
-                if (!have || dt > 0.5f) {
-                    pitch = p;
-                    roll = r;
-                    have = 1;
-                } else {
-                    float a = 1.f - expf(-dt * 1000.f / (float)SMOOTH_MS);
-                    float d = r - roll;
-                    while (d > 180.f) d -= 360.f;
-                    while (d < -180.f) d += 360.f;
-                    pitch += (p - pitch) * a;
-                    roll += d * a;
-                }
+                have = 1;
                 status_set(LADDER_ACTIVE_HEAD);
             } else if (got > 0 && m.hdr.type == TG_HUB_EVENT && m.hdr.topic == TG_HUB_TOPIC_IMU) {
                 if (m.hdr.status != last_event) {
@@ -1062,15 +1115,22 @@ static void *worker(void *arg) {
                 if (m.hdr.status == TG_HUB_E_UNAVAILABLE) status_set(LADDER_BUSY);
                 else if (m.hdr.status == TG_HUB_E_FAILED) status_set(LADDER_WAITING);
                 have = 0;
+                raw_valid = 0;
+                att.valid = 0;
             }
         }
 
         long long t = now_ms();
-        if (t < next_frame) continue;
+        if (t < next_frame) {
+            sleep_ms(1);
+            continue;
+        }
         next_frame = t + FRAME_MS;
 
-        if (have && now_us() - last_sample <= STALE_US) {
+        uint64_t render_us = now_us();
+        if (have && render_us - last_sample <= STALE_US) {
             lost_since = 0;
+            attitude_sample(&att, render_us, &pitch, &roll);
             if (!g_ov.map) {
                 if (overlay_begin() == 0) {
                     logged_overlay = 0;
