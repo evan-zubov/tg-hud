@@ -77,6 +77,7 @@ enum { SRC_AIRCRAFT, SRC_HEAD };
 /* The settings, written by tg_mod_changed (the loader's watcher thread), read by the worker. */
 static int g_enabled = 1, g_span = 30, g_width = 50, g_opacity = 100, g_gauges = 1, g_labels = 1, g_source = SRC_AIRCRAFT;
 static int g_flip_pitch = 0, g_flip_roll = 0, g_angle = 0;
+static int g_hide_sources = 1;          /* hide duplicated FC OSD sources from DJI's draw */
 
 /* OSD tape readouts, written by the OSD interposer (under g_osd_mu) and read by the renderer. */
 enum { SPEED_UNIT_KMH = 0, SPEED_UNIT_MPH, SPEED_UNIT_MS, SPEED_UNIT_FTS, SPEED_UNIT_UNKNOWN };
@@ -1142,8 +1143,11 @@ typedef struct __attribute__((packed)) {
 #define OSD_ROLL_LABEL 0x14            /* SYM_ROLL */
 #define OSD_SPEED_LABEL 0x70           /* SYM_SPEED, before the GPS speed number */
 #define OSD_ALTITUDE_LABEL 0x7F        /* SYM_ALTITUDE, before the altitude number */
+#define OSD_THR_LABEL 0x04             /* SYM_THR, before the throttle percentage */
 #define OSD_HEADING_ARROW_MIN 0x60     /* SYM_ARROW_SOUTH .. SYM_ARROW_16 precede the 3-digit heading */
 #define OSD_HEADING_ARROW_MAX 0x6F
+#define OSD_HEADING_BAR_MIN 0x18       /* SYM_HEADING_N .. SYM_HEADING_LINE: compass-bar glyphs */
+#define OSD_HEADING_BAR_MAX 0x1D
 #define OSD_UNIT_M 0x0C                /* SYM_M */
 #define OSD_UNIT_FT 0x0F               /* SYM_FT */
 #define OSD_UNIT_KM 0x7D               /* SYM_KM (older speed unit glyphs) */
@@ -1408,6 +1412,103 @@ static void osd_feed(duss_ev *ev) {
     pthread_mutex_unlock(&g_osd_mu);
 }
 
+#define OSD_FWD_MAX 128
+
+static int osd_digit(uint8_t c) { return c >= '0' && c <= '9'; }
+
+static int osd_speed_unit_sym(uint8_t c) {
+    switch (c) {
+    case OSD_UNIT_KPH: case OSD_UNIT_KM:
+    case OSD_UNIT_MPH: case OSD_UNIT_MILES:
+    case OSD_UNIT_MPS: case OSD_UNIT_FTPS: return 1;
+    default: return 0;
+    }
+}
+
+static int osd_alt_unit_sym(uint8_t c) { return c == OSD_UNIT_M || c == OSD_UNIT_FT; }
+
+static void osd_blank(uint8_t *d, uint32_t a, uint32_t b) {
+    for (; a < b; a++) d[a] = ' ';
+}
+
+/* Blank the source OSD elements we replace with the HUD (pitch, roll, throttle, heading,
+ * altitude, speed) in a write-string payload. Battery voltage and all other elements stay. */
+static int osd_filter_write(uint8_t *d, uint32_t len) {
+    int changed = 0;
+    for (uint32_t i = 4; i < len; ) {
+        uint8_t c = d[i];
+        if (c == OSD_PITCH_LABEL || c == OSD_ROLL_LABEL) {
+            uint32_t end = i + 1;
+            int digits = 0;
+            while (end < len) {
+                uint8_t v = d[end];
+                if (osd_digit(v)) { digits++; end++; }
+                else if (v == ' ' || v == '+' || v == '-' || v == '.') end++;
+                else break;
+            }
+            if (digits) { osd_blank(d, i, end); changed = 1; i = end; continue; }
+        } else if (c == OSD_THR_LABEL) {
+            uint32_t end = i + 1;
+            int digits = 0;
+            while (end < len && end <= i + 3 && (osd_digit(d[end]) || d[end] == ' ')) {
+                if (osd_digit(d[end])) digits++;
+                end++;
+            }
+            if (digits) { osd_blank(d, i, end); changed = 1; i = end; continue; }
+        } else if (c == OSD_SPEED_LABEL) {
+            uint32_t end = i + 1;
+            while (end < len && (d[end] == ' ' || d[end] == '+' || d[end] == '-' ||
+                                 osd_digit(d[end]) || d[end] == '.')) end++;
+            if (end < len && osd_speed_unit_sym(d[end])) end++;
+            osd_blank(d, i, end);
+            changed = 1;
+            i = end;
+            continue;
+        } else if (c == OSD_ALTITUDE_LABEL) {
+            uint32_t end = i + 1;
+            if (end < len && d[end] == '-') end++;
+            while (end < len && (osd_digit(d[end]) || d[end] == '.')) end++;
+            if (end < len && osd_alt_unit_sym(d[end])) end++;
+            osd_blank(d, i, end);
+            changed = 1;
+            i = end;
+            continue;
+        } else if (c >= OSD_HEADING_ARROW_MIN && c <= OSD_HEADING_ARROW_MAX) {
+            if (i + 3 < len && osd_digit(d[i + 1]) && osd_digit(d[i + 2]) && osd_digit(d[i + 3])) {
+                osd_blank(d, i, i + 4);
+                changed = 1;
+                i += 4;
+                continue;
+            }
+        } else if (c >= OSD_HEADING_BAR_MIN && c <= OSD_HEADING_BAR_MAX) {
+            uint32_t end = i + 1;
+            while (end < len && d[end] >= OSD_HEADING_BAR_MIN && d[end] <= OSD_HEADING_BAR_MAX) end++;
+            osd_blank(d, i, end);
+            changed = 1;
+            i = end;
+            continue;
+        }
+        i++;
+    }
+    return changed;
+}
+
+/* Prepare the event DJI draws: the original event has already gone through osd_feed(); return a
+ * sanitized copy (blanked source elements) when Hide OSD Sources is on, else NULL to forward
+ * the original untouched. */
+static duss_ev *osd_filter_event(duss_ev *ev, uint8_t *storage, size_t cap) {
+    if (!ev || ev->len < 4 || ev->len > OSD_FWD_MAX) return NULL;
+    if (!__atomic_load_n(&g_hide_sources, __ATOMIC_RELAXED) ||
+        !__atomic_load_n(&g_enabled, __ATOMIC_RELAXED)) return NULL;
+    if (ev->data[0] != OSD_CMD_WRITE) return NULL;
+    if ((size_t)sizeof(duss_ev) + ev->len > cap) return NULL;
+    memcpy(storage, ev, sizeof(duss_ev));
+    duss_ev *fwd = (duss_ev *)storage;
+    memcpy(fwd->data, ev->data, ev->len);
+    if (!osd_filter_write(fwd->data, ev->len)) return NULL;
+    return fwd;
+}
+
 /* Exported, and named after DJI's function: preloaded before libapp_util.so, this definition wins
  * in its PLT, so every display-port message lands here first. */
 __attribute__((visibility("default")))
@@ -1421,7 +1522,10 @@ int tg_dp_process(void *client, duss_ev *ev, void *user) {
         real = (dp_fn)dlsym(RTLD_NEXT, DP_SYM);
         __atomic_store_n(&g_real_dp, real, __ATOMIC_RELAXED);
     }
-    return real ? real(client, ev, user) : 0;
+    if (!real) return 0;
+    uint8_t fwd_buf[sizeof(duss_ev) + OSD_FWD_MAX] __attribute__((aligned(8)));
+    duss_ev *fwd = osd_filter_event(ev, fwd_buf, sizeof fwd_buf);
+    return real(client, fwd ? fwd : ev, user);
 }
 
 /* The aircraft's pitch and roll in degrees, and when the OSD was last heard from. 0: no readout
@@ -3117,6 +3221,7 @@ static void read_config(void) {
     if (angle > 60) angle = 60;
     int flip_pitch = H->cfg_get(NULL, "flip_pitch", v, sizeof v) > 0 && v[0] == '1';
     int flip_roll = H->cfg_get(NULL, "flip_roll", v, sizeof v) > 0 && v[0] == '1';
+    int hide_sources = H->cfg_get(NULL, "hide_sources", v, sizeof v) <= 0 || v[0] == '1';
     char color[16] = "white";
     if (H->cfg_get(NULL, "color", color, sizeof color) <= 0) snprintf(color, sizeof color, "white");
     int tint = TINT_WHITE;
@@ -3133,6 +3238,7 @@ static void read_config(void) {
     __atomic_store_n(&g_angle, angle, __ATOMIC_RELAXED);
     __atomic_store_n(&g_flip_pitch, flip_pitch, __ATOMIC_RELAXED);
     __atomic_store_n(&g_flip_roll, flip_roll, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_hide_sources, hide_sources, __ATOMIC_RELAXED);
 }
 
 static const char *source_name(int source) {

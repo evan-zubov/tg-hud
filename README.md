@@ -25,9 +25,12 @@ mods avoids colliding with the built-in `pitch_ladder` mod).
   (`0x70`, unit `SYM_KPH` `0x9E` / `SYM_MPH` `0x9D`, plus the older `0x7D/0x7E/0x9F/0x99`
   unit glyphs), altitude after `SYM_ALTITUDE` (`0x7F`, unit `SYM_M` `0x0C` / `SYM_FT`
   `0x0F`), and the numeric heading element's direction arrow (`0x60–0x6F`) followed by three
-  digits. Place the source elements anywhere in Betaflight's OSD layout: the mod scans the
-  whole canvas; moving the source elements away from the tapes avoids them showing through
-  the HUD (the FC OSD is on the plane above and is still drawn by DJI).
+  digits. The source elements stay enabled in Betaflight's OSD layout; with **Hide OSD
+  Sources** on, the mod blanks the forwarded copies of pitch, roll, throttle, heading (both
+  numeric and compass bar), altitude and speed before DJI draws them, while still parsing
+  the original values for the HUD. Battery voltage and the rest of the FC OSD stay visible
+  and tinted. The filter runs live; turning the setting off restores the original elements
+  without a reload.
 - Adds vertical bars below the speed and altitude pointers for battery/voltage (left, from
   pack voltage 2.5–4.2 V) and throttle stick (right) as percentages, with their labels level
   with the lower end of the tapes; they shift from the selected colour to red as the battery
@@ -116,6 +119,7 @@ example GPS speed before a GPS fix).
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `enabled` | bool | `true` | Draw the ladder. |
+| `hide_sources` | bool | `true` | Hide the FC's own pitch, roll, throttle, heading, altitude and speed OSD elements so only the HUD shows them; battery voltage stays visible. |
 | `color` | enum | `white` | Flight-OSD and HUD tint: `green` (`#38FF7A`), `orange` (`#FF9A28`), `white`. |
 | `source` | enum | `Aircraft` | `Aircraft` = FC OSD pitch/roll; `Head` = goggles IMU. |
 | `angle` | int | `0` | Camera uptilt in degrees (`-30…60`), Aircraft mode only. |
