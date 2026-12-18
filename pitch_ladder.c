@@ -880,9 +880,20 @@ static void heading_tape(canvas *c, int valid, float hdg, const char *value, flo
  * inner end pointing at the horizon, small numbers just outside the outer ends, and the fixed
  * waterline symbol (a circle on a line, with a tick above it) in the middle. */
 static void render(uint32_t *px, float pitch, float roll, int proj_idx, int angle, int span, int width, int opacity, int labels,
-                   int gauges, int batt, int thr, const tape_view *tv) {
+                   int gauges, int batt, int thr, const tape_view *tv,
+                   int16_t *clear_x0, int16_t *clear_x1) {
     canvas c = { px, CARD_W, CARD_H };
-    memset(px, 0, (size_t)CARD_W * (size_t)CARD_H * 4u);
+    /* Keep the reusable picture transparent without rewriting all 4 MB every frame: clear only
+     * the row spans the previous frame actually drew into this buffer. */
+    if (clear_x0 && clear_x1) {
+        for (int y = 0; y < CARD_H; y++) {
+            int x0 = clear_x0[y], x1 = clear_x1[y];
+            if (x0 < 0) x0 = 0;
+            if (x1 > CARD_W) x1 = CARD_W;
+            if (x1 > x0)
+                memset(px + (size_t)y * (size_t)CARD_W + (size_t)x0, 0, (size_t)(x1 - x0) * 4u);
+        }
+    }
     for (int y = 0; y < CARD_H; y++) { g_row_x0[y] = CARD_W; g_row_x1[y] = 0; }
     g_alpha = (float)(opacity < 10 ? 10 : opacity > 100 ? 100 : opacity) / 100.f;
     int tint = __atomic_load_n(&g_tint, __ATOMIC_RELAXED);
@@ -1013,6 +1024,12 @@ static void render(uint32_t *px, float pitch, float roll, int proj_idx, int angl
         gauge(&c, 60.f, gy0, gy1, batt, 0);
         gauge(&c, 898.f, gy0, gy1, thr, 1);
     }
+    if (clear_x0 && clear_x1) {
+        for (int y = 0; y < CARD_H; y++) {
+            clear_x0[y] = g_row_x0[y];
+            clear_x1[y] = g_row_x1[y];
+        }
+    }
 }
 
 /* ---- the overlay card (core.display's overlay file) ------------------------ */
@@ -1031,6 +1048,7 @@ static struct {
 } g_ov = { .lock_fd = -1, .fd = -1 };
 
 static uint32_t *g_frame;
+static int16_t g_frame_prev_x0[CARD_H], g_frame_prev_x1[CARD_H];
 
 static void overlay_init_paths(void) {
     if (g_ov.path[0]) return;
@@ -1958,6 +1976,7 @@ static struct {
     uint8_t *va[DIRECT_BUFS];
     uint32_t stride, size;
     uint8_t *stage;
+    int16_t stage_x0[CARD_H], stage_x1[CARD_H];
     int16_t prev_x0[DIRECT_BUFS][CARD_H], prev_x1[DIRECT_BUFS][CARD_H];
     int busy[DIRECT_BUFS];
     uint32_t seq[DIRECT_BUFS], next_seq;
@@ -2077,7 +2096,8 @@ static void att_debug_shared(uint64_t period_us, uint64_t t_us, float *pitch, fl
     pthread_mutex_unlock(&g_ai_mu);
 }
 
-static void hud_render_current(uint32_t *px, float pitch, float roll, uint64_t period_us, uint64_t t_us) {
+static void hud_render_current(uint32_t *px, float pitch, float roll, uint64_t period_us, uint64_t t_us,
+                               int16_t *clear_x0, int16_t *clear_x1) {
     tape_view tv;
     tape_at_shared(period_us, t_us, &tv);
     int src = __atomic_load_n(&g_source, __ATOMIC_RELAXED);
@@ -2088,7 +2108,8 @@ static void hud_render_current(uint32_t *px, float pitch, float roll, uint64_t p
            __atomic_load_n(&g_labels, __ATOMIC_RELAXED),
            __atomic_load_n(&g_gauges, __ATOMIC_RELAXED), __atomic_load_n(&g_batt_pct, __ATOMIC_RELAXED),
            __atomic_load_n(&g_thr_pct, __ATOMIC_RELAXED) >= 0
-               ? __atomic_load_n(&g_thr_pct, __ATOMIC_RELAXED) : rc_throttle(), &tv);
+               ? __atomic_load_n(&g_thr_pct, __ATOMIC_RELAXED) : rc_throttle(), &tv,
+           clear_x0, clear_x1);
 }
 
 static int prop_is(const char *name, const char *want) {
@@ -2247,7 +2268,7 @@ static int direct_alloc(void) {
     g_dir.ion = ion;
     g_dir.stride = (uint32_t)((CARD_W * 4 + 255) & ~255);
     g_dir.size = g_dir.stride * (uint32_t)CARD_H;
-    if (!g_dir.stage && !(g_dir.stage = malloc(g_dir.size))) return -1;
+    if (!g_dir.stage && !(g_dir.stage = calloc(1, g_dir.size))) return -1;
     for (int i = 0; i < DIRECT_BUFS; i++) {
         void *f = calloc(1, DIRECT_FRM_SIZE);
         if (!f) return -1;
@@ -2366,6 +2387,8 @@ static int overlay_gate_begin(void) {
     if (overlay_begin() != 0) return -1;
     if (!g_frame) return -1;
     memset(g_frame, 0, (size_t)CARD_W * (size_t)CARD_H * 4u);
+    memset(g_frame_prev_x0, 0, sizeof g_frame_prev_x0);
+    memset(g_frame_prev_x1, 0, sizeof g_frame_prev_x1);
     overlay_write(g_frame);             /* static transparent gate for overlay_shown() */
     return 0;
 }
@@ -2390,10 +2413,10 @@ static void direct_copy_frame(int slot) {
 
 static void *panel_thread(void *arg) {
     (void)arg;
-    setpriority(PRIO_PROCESS, (id_t)syscall(__NR_gettid), -5);
+    setpriority(PRIO_PROCESS, (id_t)syscall(__NR_gettid), -3);
     struct sched_param sp;
     memset(&sp, 0, sizeof sp);
-    sp.sched_priority = 45;
+    sp.sched_priority = 10;             /* below DJI's media/DSP RT threads (rtprio 23) */
     int rt = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
     if (rt != 0) TG_LOG(H, TG_WARN, "direct plane: real-time scheduling refused (%d)", rt);
     int plane_on = 0;
@@ -2429,7 +2452,8 @@ static void *panel_thread(void *arg) {
         float pitch, roll;
         uint64_t period = __atomic_load_n(&g_panel_us, __ATOMIC_RELAXED);
         if (!att_at_shared(period, render_us, &pitch, &roll)) continue;
-        hud_render_current((uint32_t *)g_dir.stage, pitch, roll, period, render_us);
+        hud_render_current((uint32_t *)g_dir.stage, pitch, roll, period, render_us,
+                           g_dir.stage_x0, g_dir.stage_x1);
         direct_copy_frame(slot);
         *(uint64_t *)((uint8_t *)g_dir.desc[slot] + DIRECT_FRM_PTS) = render_us;
         if (g_dir.mem_sync)
@@ -2789,7 +2813,7 @@ static void *worker(void *arg) {
                         __atomic_store_n(&g_vis_queued, 0, __ATOMIC_RELEASE);
                 }
             }
-            sleep_ms(1);
+            sleep_ms(2);
             continue;
         }
         int due = 0, from_frame = 0;
@@ -2830,7 +2854,8 @@ static void *worker(void *arg) {
                 }
             }
             if (g_ov.map) {
-                hud_render_current(g_frame, pitch, roll, panel_us, render_us);
+                hud_render_current(g_frame, pitch, roll, panel_us, render_us,
+                                   g_frame_prev_x0, g_frame_prev_x1);
                 overlay_write(g_frame);
                 __atomic_add_fetch(&g_render_count, 1, __ATOMIC_RELAXED);
             }
@@ -3250,7 +3275,7 @@ static int start_worker(void) {
     if (!D) return -1;
     if (!g_frame) {
         const size_t bytes = (size_t)CARD_W * (size_t)CARD_H * 4u;
-        g_frame = malloc(bytes);
+        g_frame = calloc(1, bytes);
         if (!g_frame) {
             TG_LOG(H, TG_ERROR, "no memory for a %dx%d picture", CARD_W, CARD_H);
             return -1;
