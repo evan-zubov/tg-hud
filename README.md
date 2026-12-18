@@ -37,9 +37,13 @@ mods avoids colliding with the built-in `pitch_ladder` mod).
   built-in seven-segment vector digits. Colour matching with the flight controller's OSD is
   intentionally not coupled to other mods for now.
 
-The overlay is rendered every frame (`frame_ms = 16`, about 60 Hz), and the pitch/roll
-attitude is linearly interpolated between source updates (OSD readout or head-IMU samples)
-so the ladder position updates smoothly on every rendered frame.
+The overlay renders one frame per new UI frame (tracking `core.display`'s `frames()` counter),
+so the card advances in step with the goggles' GUI instead of beating against it with a
+free-running timer; if the UI is idle for 250 ms it publishes one card anyway, and without
+the frame counter it falls back to the `frame_ms = 16` timer. The pitch/roll attitude is
+linearly interpolated between source updates (OSD readout or head-IMU samples) and then
+low-pass filtered with the `smooth_ms = 150` time constant to suppress noise, so the ladder
+position changes smoothly on every rendered frame.
 
 The picture is a real composited overlay card published through the official
 `core.display` overlay-file mechanism (`run/display/overlay` in `tg_popup.h` format while
@@ -57,7 +61,7 @@ panel or another app's picture is shown.
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `enabled` | bool | `true` | Draw the ladder. |
-| `color` | enum | `white` | Whole-OSD tint: `green` (`#38FF7A`), `orange` (`#FF9A28`), `white`. |
+| `color` | enum | `white` | Flight-OSD and HUD tint: `green` (`#38FF7A`), `orange` (`#FF9A28`), `white`. |
 | `source` | enum | `Aircraft` | `Aircraft` = FC OSD pitch/roll; `Head` = goggles IMU. |
 | `camera` | enum | `O4` | Vertical FOV preset: `O4` (78.0°) or `O4 Pro` (131.3°). |
 | `angle` | int | `0` | Camera uptilt in degrees (`-30…60`), Aircraft mode only. |

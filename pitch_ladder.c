@@ -52,6 +52,8 @@ TG_MOD("evan_zubov_hud");
 #define CARD_X ((TG_SCREEN_W - CARD_W) / 2)
 #define CARD_Y ((TG_SCREEN_H - CARD_H) / 2)
 #define FRAME_MS TG_PITCH_LADDER_FRAME_MS
+#define STALL_MS 250                     /* UI idle this long: publish one card anyway */
+#define SMOOTH_MS TG_PITCH_LADDER_SMOOTH_MS
 #define STALE_US ((uint64_t)TG_PITCH_LADDER_STALE_MS * 1000u)
 #define OSD_STALE_US 3000000u                /* no OSD message for this long: no attitude */
 #define RETRY_MS TG_PITCH_LADDER_HUB_RETRY_MS
@@ -983,6 +985,43 @@ static void attitude_sample(const attitude_interp *s, uint64_t t_us, float *pitc
     *roll = r;
 }
 
+/* Exponential low-pass filter on the interpolated attitude: suppresses readout noise and
+ * residual jitter without delaying a step more than SMOOTH_MS. Roll is smoothed along the
+ * shortest arc so a wrap across +/-180 deg does not swing the ladder around. */
+typedef struct {
+    int valid;
+    uint64_t t_us;
+    float pitch, roll;
+} attitude_smooth;
+
+static void attitude_smooth_reset(attitude_smooth *s) { s->valid = 0; }
+
+static void attitude_smooth_step(attitude_smooth *s, float pitch, float roll, uint64_t t_us) {
+    if (!s->valid) {
+        s->valid = 1;
+        s->t_us = t_us;
+        s->pitch = pitch;
+        s->roll = roll;
+        return;
+    }
+    if (t_us <= s->t_us) return;
+    float dt = (float)(t_us - s->t_us) / 1000000.f;
+    s->t_us = t_us;
+    if (dt > 0.5f) {                    /* a long gap: snap instead of sweeping */
+        s->pitch = pitch;
+        s->roll = roll;
+        return;
+    }
+    float a = 1.f - expf(-dt * 1000.f / (float)SMOOTH_MS);
+    s->pitch += (pitch - s->pitch) * a;
+    float d = roll - s->roll;
+    while (d > 180.f) d -= 360.f;
+    while (d < -180.f) d += 360.f;
+    s->roll += d * a;
+    while (s->roll > 180.f) s->roll -= 360.f;
+    while (s->roll < -180.f) s->roll += 360.f;
+}
+
 /* ---- the worker: attitude source and renderer ------------------------------ */
 
 static void *worker(void *arg) {
@@ -991,10 +1030,16 @@ static void *worker(void *arg) {
     long long next_try = 0, next_frame = 0;
     uint64_t last_sample = 0;
     attitude_interp att;
+    attitude_smooth sm;
     memset(&att, 0, sizeof att);
+    memset(&sm, 0, sizeof sm);
     float raw_pitch = 0.f, raw_roll = 0.f, pitch = 0.f, roll = 0.f;
     int raw_valid = 0, have = 0, seen_push = 0;
     uint64_t last_debug = 0, lost_since = 0;
+    unsigned long last_ui_frames = 0;
+    long long last_due_ms = 0;
+    int seen_sync = 0;
+    unsigned long render_count = 0;
 
     status_set(LADDER_WAITING);
     while (!__atomic_load_n(&g_stop, __ATOMIC_RELAXED)) {
@@ -1008,6 +1053,7 @@ static void *worker(void *arg) {
                 tg_hub_close(fd);
                 fd = -1;
                 have = 0;
+                attitude_smooth_reset(&sm);
                 next_try = 0;
                 last_open = TG_HUB_OK;
             }
@@ -1033,17 +1079,18 @@ static void *worker(void *arg) {
                 status_set(LADDER_ACTIVE_AIRCRAFT);
                 if (now - last_debug >= 1000000) {
                     last_debug = now;
-                    attitude_sample(&att, t_sample, &pitch, &roll);
-                    TG_LOG(H, TG_DEBUG, "aircraft attitude: pitch %+.1f roll %+.1f (OSD %+.1f/%+.1f, %u messages, batt %d%% thr %d%%)",
-                           (double)pitch, (double)roll, (double)p, (double)r, osd_n,
+                    TG_LOG(H, TG_DEBUG, "aircraft attitude: pitch %+.1f roll %+.1f (OSD %+.1f/%+.1f, %u messages, batt %d%% thr %d%%, %lu renders, %lu UI frames)",
+                           (double)sm.pitch, (double)sm.roll, (double)p, (double)r, osd_n,
                            __atomic_load_n(&g_batt_pct, __ATOMIC_RELAXED),
                            __atomic_load_n(&g_thr_pct, __ATOMIC_RELAXED) >= 0
-                               ? __atomic_load_n(&g_thr_pct, __ATOMIC_RELAXED) : rc_throttle());
+                               ? __atomic_load_n(&g_thr_pct, __ATOMIC_RELAXED) : rc_throttle(),
+                           render_count, D ? D->frames() : 0ul);
                 }
             } else {
                 have = 0;
                 raw_valid = 0;
                 att.valid = 0;
+                attitude_smooth_reset(&sm);
                 status_set(LADDER_WAITING);
                 sleep_ms(10);
             }
@@ -1091,6 +1138,7 @@ static void *worker(void *arg) {
                     have = 0;
                     raw_valid = 0;
                     att.valid = 0;
+                    attitude_smooth_reset(&sm);
                     next_try = now_ms() + RETRY_MS;
                     status_set(LADDER_WAITING);
                 }
@@ -1117,20 +1165,47 @@ static void *worker(void *arg) {
                 have = 0;
                 raw_valid = 0;
                 att.valid = 0;
+                attitude_smooth_reset(&sm);
             }
         }
 
+        /* Render one overlay frame per new UI frame (D->frames() counts the GUI's pushed
+         * frames), so the card advances in step with the panel instead of beating against it
+         * with a free-running timer. If the UI goes completely idle (no frame for STALL_MS),
+         * write one card anyway so the next redraw picks it up; without core.display's
+         * frame counter, fall back to the free-running FRAME_MS timer. */
         long long t = now_ms();
-        if (t < next_frame) {
+        int due = 0, from_frame = 0;
+        if (D) {
+            unsigned long uf = D->frames();
+            if (uf != last_ui_frames) {
+                last_ui_frames = uf;
+                due = 1;
+                from_frame = 1;
+            } else if (t - last_due_ms >= STALL_MS) {
+                due = 1;
+            }
+        } else if (t >= next_frame) {
+            due = 1;
+        }
+        if (!due) {
             sleep_ms(1);
             continue;
         }
+        last_due_ms = t;
         next_frame = t + FRAME_MS;
+        if (from_frame && !seen_sync && g_ov.map) {
+            seen_sync = 1;
+            TG_LOG(H, TG_INFO, "frame sync: following the UI's frames");
+        }
 
         uint64_t render_us = now_us();
         if (have && render_us - last_sample <= STALE_US) {
             lost_since = 0;
             attitude_sample(&att, render_us, &pitch, &roll);
+            attitude_smooth_step(&sm, pitch, roll, render_us);
+            pitch = sm.pitch;
+            roll = sm.roll;
             if (!g_ov.map) {
                 if (overlay_begin() == 0) {
                     logged_overlay = 0;
@@ -1149,6 +1224,7 @@ static void *worker(void *arg) {
                        __atomic_load_n(&g_thr_pct, __ATOMIC_RELAXED) >= 0
                            ? __atomic_load_n(&g_thr_pct, __ATOMIC_RELAXED) : rc_throttle());
                 overlay_write(g_frame);
+                render_count++;
             }
         } else if (g_ov.map) {
             /* no attitude for a moment (e.g. an OSD repaint): keep the last frame, hide only
