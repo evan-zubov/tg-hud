@@ -2,14 +2,7 @@ This mod is derived from the Pitch Ladder mod in tinkerglass
 (https://github.com/tinkerglass-org/tinkerglass), licensed under
 AGPL-3.0-or-later; see LICENSE and NOTICE.
 
-Bundled header:
-- osd_fonts/dpf.h — the DPF pack format and LZW bitmap stream decoder from
-  tinkerglass mods/osd_fonts/dpf.h (https://github.com/tinkerglass-org/tinkerglass),
-  licensed under AGPL-3.0-or-later. Header-only; no Embedded Wizard or tg.h.
-
-At runtime the mod optionally reads the OSD Fonts mod's installed data and assets
-(osd_fonts.dpf / text-*.dpf) when OSD Fonts is selected for the overlay typeface and
-colour; no font or image assets are bundled in this repository.
+This repository bundles no third-party code, fonts or assets.
 
 It is built against the tinkerglass mod SDK headers (tg.h, tg_hub.h, tg_status.h),
 which are part of tinkerglass (AGPL-3.0-or-later; see NOTICE and LICENSE).

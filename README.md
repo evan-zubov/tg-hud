@@ -11,21 +11,21 @@ mods avoids colliding with the built-in `pitch_ladder` mod).
 
 ## What it does
 
-- Draws a HUD-style pitch ladder in the OSD Fonts colour (green, or DJI's white): horizon
-  line, 10° pitch rungs above and below it (dashed below the horizon), claws at the inner
-  ends, degree labels outside, and the fixed flight-path/waterline symbol in the middle.
+- Draws a HUD-style pitch ladder in HUD green: horizon line, 10° pitch rungs above and
+  below it (dashed below the horizon), claws at the inner ends, degree labels outside, and
+  the fixed flight-path/waterline symbol in the middle.
 - Adds vertical side bars for battery (left, from pack voltage 2.5–4.2 V) and throttle stick
-  (right) as percentages, shifting from the OSD colour to red as the battery empties or the
-  throttle nears full.
+  (right) as percentages, shifting from green to red as the battery empties or the throttle
+  nears full.
 - Default `Aircraft` attitude reads the flight controller's exact pitch and roll from the
   OSD inside DJI's process (turn on the pitch and roll readouts in the Betaflight/INAV OSD
   layout); nothing is sent on the bus and DJI's head tracking keeps working. `Head` mode
   uses the goggles' own IMU from `core.hub` for aircraft whose OSD has no such readout.
 - Scales the ladder with the selected camera's vertical FOV (O4 78.0° / O4 Pro 131.3°) and
   shifts it for camera uptilt, matching Flight Path Vector.
-- When OSD Fonts is installed, degree labels use the overlay typeface chosen there and
-  follow its colour; without it, labels fall back to the goggles' OSD font or seven-segment
-  digits.
+- Degree labels use the goggles' own OSD font through Embedded Wizard, falling back to
+  built-in seven-segment vector digits. Colour matching with the flight controller's OSD is
+  intentionally not coupled to other mods for now.
 
 The picture is a real composited overlay card via `core.display` version 3 and disappears
 while a DJI menu, panel or another app's picture is shown.
@@ -93,7 +93,6 @@ mod.json                              # schema 3 standalone manifest
 contract.json                         # mod-specific constants
 gen/tg_evan_zubov_hud_contract.h      # generated from contract.json
 pitch_ladder.c                        # preload library source
-osd_fonts/dpf.h                       # vendored header-only DPF reader from tinkerglass
 .github/workflows/ci.yml              # tinkerglass reusable mod-build / mod-release CI
 LICENSE, NOTICE, THIRD-PARTY-NOTICES  # AGPL-3.0-or-later and attributions
 ```

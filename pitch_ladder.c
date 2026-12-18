@@ -38,9 +38,6 @@
 #include "tg_status.h"
 #include "tg_evan_zubov_hud_contract.h"
 
-/* Vendored from the tinkerglass OSD Fonts mod (header-only, no EW or tg.h). */
-#include "osd_fonts/dpf.h"
-
 TG_MOD("evan_zubov_hud");
 
 #define CARD_W TG_PITCH_LADDER_OVERLAY_W
@@ -151,7 +148,7 @@ typedef struct {
 } ink;
 
 static const ink SHADOW = { 0, 0, 0, 0.42f };
-static ink HUD = { 0.22f, 1.f, 0.48f, 1.f };   /* the OSD Fonts colour: green, or DJI's white */
+static const ink HUD = { 0.22f, 1.f, 0.48f, 1.f };   /* HUD green */
 static float g_alpha = 1.f;                            /* the Opacity setting, 0..1 */
 
 /* premultiplied BGRA, source-over */
@@ -318,16 +315,11 @@ static void glyph(canvas *c, const frame *f, char ch, float x, float y, float gw
 
 static uint64_t now_us(void);            /* defined with the overlay card, below */
 
-/* The labels use the face the OSD Fonts mod serves for the flight controller's overlay, so changing
- * "Overlay typeface" changes DJI's OSD text and the ladder together. That face is a .dpf atlas of
- * 36x54 cells; its ASCII layer is decoded once into 8-bit coverage at the cells' own size, so the
- * labels are exactly as tall as the OSD's digits. Rendering only reads the bitmaps, so the worker
- * makes no Embedded Wizard calls. With `font=dji` (DJI's own art, served by nobody) the labels fall
- * back to the goggles' own OSD font through EW, as before; with neither, to the seven-segment
- * digits. The worker re-checks the setting twice a second, so a change is live. */
+/* The labels use the goggles' own OSD face (DuFontOSDFontSize32) read through Embedded Wizard
+ * once on the UI thread; if that face is unavailable, they fall back to the built-in
+ * seven-segment vector digits. */
 typedef struct {
     int w, h, ox, oy, adv;
-    unsigned char alt;                  /* the atlas glyph is unusable (e.g. a font's tiny '%') */
     unsigned char *cov;
 } fglyph;
 typedef struct {
@@ -343,7 +335,6 @@ typedef struct {                        /* the EW font's glyph destination */
 } fsurf;
 
 static fface *g_face;                   /* the published set, NULL -> seven-segment */
-static char g_want_key[96];             /* the choice the worker last asked the UI to load */
 
 static const fglyph *fglyph_get(const fface *f, char ch) {
     unsigned u = (unsigned char)ch;
@@ -390,253 +381,20 @@ static int face_load_ew(fface *f) {
     return have;
 }
 
-/* The pack the OSD Fonts mod serves for `font`. `auto` is Betaflight's art on the canvas this
- * ladder reads (the HD one); the explicit choices are the same file on either canvas. */
-static int face_path(const char *font, char *out, int len) {
-    if (!H) return -1;
-    const char *pick = !strcmp(font, "auto") ? "betaflight" : font;
-    if (!strcmp(pick, "uploaded")) {
-        char data[400];
-        if (H->path(TG_PATH_KIND_DATA, "osd_fonts", data, sizeof data) < 0) return -1;
-        snprintf(out, len, "%s/osd_fonts.dpf", data);
-    } else {
-        char files[400];
-        if (H->path(TG_PATH_KIND_FILES, "osd_fonts", files, sizeof files) < 0) return -1;
-        snprintf(out, len, "%s/assets/text-%s.dpf", files, pick);
-    }
-    return 0;
-}
-
-/* Decode the ASCII cells of a text pack into coverage bitmaps. */
-static int face_load_pack(const char *path, fface *f) {
-    dpack *p = pack_load(path, NULL);
-    if (!p) return 0;
-    dsheet *s = pack_sheet(p, "MxDisplayPortBFHDFont");
-    if (!s) s = pack_sheet(p, "MxDisplayPortINAVHDFont");
-    if (!s) return 0;
-    const int cw = s->cell_w, ch = s->cell_h;
-    const int base = ch == 66 ? 51 : 42;    /* the cell baseline, as gen_dpf.py places text */
-    size_t bytes = (size_t)s->frame_w * (size_t)s->frame_h * 4;
-    unsigned char *px = malloc(bytes);
-    if (!px) return 0;
-    if (ew_unpack(p->file + s->off, s->end - s->off, px, bytes) != 0) { free(px); return 0; }
-    int have = 0, dig = 0;
-    const int sparse = s->rows == 4;    /* a text layer: 4 rows of ASCII cells */
-    for (int code = 0x20; code <= 0x5f; code++) {
-        int tx = sparse ? code - 0x20 : code;
-        int x0 = (tx % 16) * cw, y0 = (tx / 16) * ch;
-        int xa = cw, xb = -1, ya = ch, yb = -1;
-        for (int y = 0; y < ch; y++)
-            for (int x = 0; x < cw; x++)
-                if (px[((size_t)(y0 + y) * s->frame_w + (x0 + x)) * 4 + 3] > 8) {
-                    if (x < xa) xa = x;
-                    if (x > xb) xb = x;
-                    if (y < ya) ya = y;
-                    if (y > yb) yb = y;
-                }
-        if (xb < xa) continue;                      /* a blank cell (the space) */
-        int w = xb - xa + 1, hh = yb - ya + 1;
-        unsigned char *cov = malloc((size_t)w * (size_t)hh);
-        if (!cov) continue;
-        for (int y = 0; y < hh; y++)
-            for (int x = 0; x < w; x++)
-                cov[(size_t)y * w + x] =
-                    px[((size_t)(y0 + ya + y) * s->frame_w + (x0 + xa + x)) * 4 + 3];
-        f->g[code].w = w;
-        f->g[code].h = hh;
-        f->g[code].ox = 0;                          /* proportional: the ink starts at the pen */
-        f->g[code].oy = ya - base;                  /* keep its height in the cell, not the baseline */
-        f->g[code].adv = w + (cw >= 36 ? 3 : 2);
-        f->g[code].cov = cov;
-        have++;
-        if (code == '0') dig = hh;
-    }
-    free(px);
-    f->dig_h = dig > 6 ? dig : ch * 2 / 3;
-    /* A hyphen sits on the baseline in some faces (tgl's), where it reads as an underscore:
-     * lift it to the digits' optical middle, where a HUD's minus belongs. */
-    const fglyph *zero = &f->g['0'];
-    fglyph *dash = &f->g['-'];
-    if (zero->cov && dash->cov) dash->oy = zero->oy + zero->h / 2 - dash->h / 2;
-    /* A source face can have a broken glyph - tgl's '%' is 3 px wide - so draw that one from the
-     * ladder's own vector shapes at the same height instead of showing a speck. */
-    if (f->g['%'].cov && f->g['%'].h * 2 < f->dig_h) {
-        f->g['%'].alt = 1;
-        f->g['%'].adv = f->dig_h * 3 / 5 + 2;
-    }
-    return have;
-}
-
-
-/* ---- the stock DJI overlay atlas ------------------------------------------- */
-
-/* With `font=dji` the OSD Fonts mod serves nothing: the flight controller's OSD is drawn from
- * DJI's own stock atlas (MxDisplayPortBFHDFont). The labels must use that same face, not the
- * goggles' readout face (DuFontOSDFontSize32, which is the oblique one). Read DJI's atlas out of
- * the running UI, exactly as osd_fonts' stock layer does. */
-typedef struct {                        /* ewextbmp.h XBmpFrameRes, 24 B */
-    int opq_x, opq_y, opq_w, opq_h;
-    unsigned int pixel1, pixel2;
-} ew_frame;
-
-typedef struct {                        /* ewextbmp.h XBmpRes, 80 B */
-    unsigned int magic;
-    int format;
-    int frame_w, frame_h;
-    int delay, frames;
-    const unsigned short *mapping;
-    const ew_frame *frame_res;
-    const void *pixel1, *pixel2;
-    const unsigned *clut;
-    int compressed;
-    const char *name;
-} ew_bmp;
-
-typedef struct {                        /* the 24-byte XVariant the UI passes around */
-    const void *entries;
-    long count;
-    long reserved;
-} ew_variant;
-
-typedef struct {                        /* one entry of that variant, 16 B */
-    int lang, style;
-    const void *block;
-    int reserved;
-} ew_entry;
-
-static unsigned char *stock_sheet(int *cw, int *ch, int *rows, int *base) {
-    const void *desc = dlsym(RTLD_DEFAULT, "MxDisplayPortBFHDFont");
-    if (!desc) return NULL;
-    const ew_variant *v = desc;
-    const ew_entry *e = v->entries;
-    const ew_bmp *b = e ? e->block : NULL;
-    if (!b || !b->pixel1 || b->frames < 1 || !b->frame_res || b->frame_w <= 0 || b->frame_h <= 0) return NULL;
-    const int fw = b->frame_w, fh = b->frame_h;
-    *cw = fw / 16;
-    *ch = *cw * 3 / 2;                  /* the stock HD cell is 36 x 54 */
-    if (*cw <= 0 || *ch <= 0 || fh < *ch) return NULL;
-    *rows = fh / *ch;
-    *base = *ch == 66 ? 51 : 42;
-    size_t bytes = (size_t)fw * (size_t)fh * 4u;
-    unsigned char *px = malloc(bytes);
-    if (!px) return NULL;
-    const unsigned char *src = (const unsigned char *)b->pixel1 + b->frame_res[0].pixel1;
-    if (ew_unpack(src, bytes, px, bytes) != 0) { free(px); return NULL; }
-    return px;
-}
-
-static int face_load_stock(fface *f) {
-    int cw, ch, rows, base;
-    unsigned char *px = stock_sheet(&cw, &ch, &rows, &base);
-    if (!px) return 0;
-    const int fw = cw * 16, fh = ch * rows;
-    const int sparse = rows == 4;       /* a text layer; the stock sheet is the full 16x10 grid */
-    int have = 0, dig = 0;
-    for (int code = 0x20; code <= 0x5f; code++) {
-        int tx = sparse ? code - 0x20 : code;
-        int x0 = (tx % 16) * cw, y0 = (tx / 16) * ch;
-        int xa = cw, xb = -1, ya = ch, yb = -1;
-        for (int y = 0; y < ch; y++)
-            for (int x = 0; x < cw; x++)
-                if (px[((size_t)(y0 + y) * fw + (x0 + x)) * 4 + 3] > 8) {
-                    if (x < xa) xa = x;
-                    if (x > xb) xb = x;
-                    if (y < ya) ya = y;
-                    if (y > yb) yb = y;
-                }
-        if (xb < xa) continue;
-        int w = xb - xa + 1, hh = yb - ya + 1;
-        unsigned char *cov = malloc((size_t)w * (size_t)hh);
-        if (!cov) continue;
-        for (int y = 0; y < hh; y++)
-            for (int x = 0; x < w; x++)
-                cov[(size_t)y * w + x] =
-                    px[((size_t)(y0 + ya + y) * fw + (x0 + xa + x)) * 4 + 3];
-        f->g[code].w = w;
-        f->g[code].h = hh;
-        f->g[code].ox = 0;
-        f->g[code].oy = ya - base;
-        f->g[code].adv = w + 3;
-        f->g[code].cov = cov;
-        have++;
-        if (code == '0') dig = hh;
-    }
-    free(px);
-    f->dig_h = dig > 6 ? dig : ch * 2 / 3;
-    const fglyph *zero = &f->g['0'];
-    fglyph *dash = &f->g['-'];
-    if (zero->cov && dash->cov) dash->oy = zero->oy + zero->h / 2 - dash->h / 2;
-    if (f->g['%'].cov && f->g['%'].h * 2 < f->dig_h) {
-        f->g['%'].alt = 1;
-        f->g['%'].adv = f->dig_h * 3 / 5 + 2;
-    }
-    return have;
-}
-
-/* UI thread: build a new set (the old one stays; a frame may still be reading it). */
+/* UI thread: load the goggles' own OSD font (DuFontOSDFontSize32) through EW. */
 static void font_load(void *arg) {
     (void)arg;
-    char font[32] = "dji", path[520];
-    if (H && H->cfg_get("osd_fonts", "font", font, sizeof font) < 0) snprintf(font, sizeof font, "dji");
-
     fface *f = calloc(1, sizeof *f);
     if (!f) return;
-    int have = 0;
-    const char *from = "";
-    if (!strcmp(font, "dji")) {
-        have = face_load_stock(f);
-        from = "DJI's stock OSD atlas";
-    } else if (face_path(font, path, sizeof path) == 0) {
-        have = face_load_pack(path, f);
-        from = path;
-    }
+    int have = face_load_ew(f);
     if (have > 0) {
-        if (H) TG_LOG(H, TG_INFO, "labels: %d glyphs for font=%s from %s", have, font, from);
-    } else {
-        memset(f, 0, sizeof *f);
-        have = face_load_ew(f);
-        if (H && have > 0) TG_LOG(H, TG_INFO, "labels: %d glyphs from DJI's own OSD font", have);
-    }
-    if (have > 0) {
+        if (H) TG_LOG(H, TG_INFO, "labels: %d glyphs from DJI's own OSD font", have);
         __atomic_store_n(&g_face, f, __ATOMIC_RELEASE);
     } else {
         free(f);
         __atomic_store_n(&g_face, NULL, __ATOMIC_RELEASE);
         if (H) TG_LOG(H, TG_WARN, "labels: no OSD font; seven-segment digits");
     }
-}
-
-/* The settings that decide the face, so the worker can notice a change (and a replaced upload). */
-static void face_current_key(char *out, int len) {
-    char font[32] = "dji", path[520];
-    if (H && H->cfg_get("osd_fonts", "font", font, sizeof font) < 0) snprintf(font, sizeof font, "dji");
-    snprintf(out, len, "%s", font);
-    if (strcmp(font, "dji") != 0 && face_path(font, path, sizeof path) == 0) {
-        struct stat st;
-        if (stat(path, &st) == 0) snprintf(out, len, "%s|%lld|%lld", font, (long long)st.st_mtime, (long long)st.st_size);
-    }
-}
-
-/* Worker: twice a second, ask the UI to reload when the OSD Fonts choice changed, and take the
- * colour the OSD is drawn in (DJI's white or the ladder's green) for the ladder's own ink. */
-static void face_poll(void) {
-    static uint64_t next;
-    uint64_t t = now_us();
-    if (t < next) return;
-    next = t + 500000u;
-    char color[16] = "green";
-    if (H && H->cfg_get("osd_fonts", "color", color, sizeof color) < 0)
-        snprintf(color, sizeof color, "green");
-    int green = !strcmp(color, "green");
-    HUD.r = green ? 0.22f : 1.f;
-    HUD.g = 1.f;
-    HUD.b = green ? 0.48f : 1.f;
-
-    char key[96];
-    face_current_key(key, sizeof key);
-    if (!strcmp(key, g_want_key)) return;
-    snprintf(g_want_key, sizeof g_want_key, "%s", key);
-    if (!D || D->ui_post(font_load, NULL) < 0) g_want_key[0] = 0;   /* retry next time */
 }
 
 /* Text centred at (lx, ly) in ladder coordinates, from the font bitmaps. */
@@ -659,22 +417,18 @@ static void text_draw(canvas *c, const frame *f, const char *text, float lx, flo
     for (const char *p = text; *p; p++) {
         const fglyph *g = fglyph_get(face, *p);
         if (!g) { pen += 10.f * scale; continue; }
-        if (g->alt) {
-            glyph(c, f, *p, pen, baseline - gh, gh * 0.6f, gh);
-        } else {
-            for (int j = 0; j < g->h; j++) {
-                for (int i = 0; i < g->w; i++) {
-                    unsigned a = g->cov[(size_t)j * (size_t)g->w + (size_t)i];
-                    if (!a) continue;
-                    float cov = (float)a / 255.f;
-                    float px = pen + (float)(g->ox + i) * scale;
-                    float py = baseline + (float)(g->oy + j) * scale;
-                    float x, y;
-                    project(f, px + 1.4f, py + 1.4f, &x, &y);
-                    plot(c, (int)floorf(x), (int)floorf(y), &SHADOW, cov * 0.9f);
-                    project(f, px, py, &x, &y);
-                    plot(c, (int)floorf(x), (int)floorf(y), &HUD, cov);
-                }
+        for (int j = 0; j < g->h; j++) {
+            for (int i = 0; i < g->w; i++) {
+                unsigned a = g->cov[(size_t)j * (size_t)g->w + (size_t)i];
+                if (!a) continue;
+                float cov = (float)a / 255.f;
+                float px = pen + (float)(g->ox + i) * scale;
+                float py = baseline + (float)(g->oy + j) * scale;
+                float x, y;
+                project(f, px + 1.4f, py + 1.4f, &x, &y);
+                plot(c, (int)floorf(x), (int)floorf(y), &SHADOW, cov * 0.9f);
+                project(f, px, py, &x, &y);
+                plot(c, (int)floorf(x), (int)floorf(y), &HUD, cov);
             }
         }
         pen += (float)g->adv * scale;
@@ -1121,7 +875,6 @@ static void *worker(void *arg) {
 
     status_set(LADDER_WAITING);
     while (!__atomic_load_n(&g_stop, __ATOMIC_RELAXED)) {
-        face_poll();                    /* follow the OSD Fonts typeface choice */
         int src = __atomic_load_n(&g_source, __ATOMIC_RELAXED);
         uint64_t now = now_us();
 
@@ -1408,10 +1161,7 @@ __attribute__((visibility("default"))) int tg_mod_init(const tg_host *host) {
         snprintf(g_status_path, sizeof g_status_path, "%s/" TG_HOME_STATUS, run);
     read_config();
     D = H->service_get(TG_SERVICE_DISPLAY, TG_DISPLAY_VERSION);
-    if (D) {
-        face_current_key(g_want_key, sizeof g_want_key);
-        D->ui_post(font_load, NULL);
-    }
+    if (D) D->ui_post(font_load, NULL);
     if (!D) {
         TG_LOG(H, TG_WARN, "no display service version %d (core.display 1.2.0); nothing can be drawn", TG_DISPLAY_VERSION);
         status_set(LADDER_NO_DISPLAY);
