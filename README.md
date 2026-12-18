@@ -53,23 +53,36 @@ mods avoids colliding with the built-in `pitch_ladder` mod).
   built-in seven-segment vector digits. Colour matching with the flight controller's OSD is
   intentionally not coupled to other mods for now.
 
-The overlay renders one frame per new UI frame (tracking `core.display`'s `frames()` counter),
-so the card advances in step with the goggles' GUI instead of beating against it with a
-free-running timer; if the UI is idle for 250 ms it publishes one card anyway, and without
-the frame counter it falls back to the `frame_ms = 16` timer. The pitch/roll attitude is
-linearly interpolated between source updates (OSD readout or head-IMU samples) and then
-filtered with a One Euro filter (`min_cutoff = 0.6` Hz at rest, `beta = 0.02` Hz per deg/s of
-angular rate, `d_cutoff = 1.0` Hz on the speed estimate) so noise is suppressed at rest while
-fast maneuvers pass with little lag. The filter runs on a fixed tick grid at the panel's
-actual refresh rate, read from `/proc/display/timing` (e.g. 59.94 Hz or 100.08 Hz, 60 Hz
-fallback), and the rendered value is advanced to the exact UI frame time; each rendered frame
-therefore shows the correctly timed state even though the card itself is published at the UI
-frame rate.
+The pitch/roll attitude is linearly interpolated between source updates (OSD readout or
+head-IMU samples) and then filtered with a One Euro filter (`min_cutoff = 0.6` Hz at rest,
+`beta = 0.02` Hz per deg/s of angular rate, `d_cutoff = 1.0` Hz on the speed estimate) so
+noise is suppressed at rest while fast maneuvers pass with little lag. The filter runs on a
+fixed tick grid at the panel's actual refresh rate, read from `/proc/display/timing` (59.94 Hz
+or 100.08 Hz, 60 Hz fallback).
 
-The picture is a real composited overlay card published through the official
-`core.display` overlay-file mechanism (`run/display/overlay` in `tg_popup.h` format while
-holding `flock(LOCK_EX)` on `run/display/overlay.lock`) and disappears while a DJI menu,
-panel or another app's picture is shown.
+**Direct GFX1 presentation at panel refresh:** the HUD renders and pushes one straight-alpha
+960x1080 BGRA card to the display's GFX1 plane (below the stock UI's GFX0) once per panel
+vsync, paced with `duss_hal_display_wait_sync_signal` and recycled through the display's
+frame-cycle callback. It runs at the panel's real rate (60 or 100 Hz) instead of the
+~15-20 Hz Embedded Wizard UI frame rate. To own GFX1 the mod stops `dji_arhome` (which keeps
+GFX1 occupied) while the `dji_glasses` process lives and restores it when the process exits
+normally. While it owns GFX1 it leaves a marker in the mod's run directory; the next session
+picks that up, re-adopting the stopped service when the HUD is enabled or restoring it
+immediately when the HUD is disabled or unavailable (this also covers a session stopped by
+`tg stop` or a crash). (Restarting `dji_arhome` live reorders GFX0 under GFX1, so the mod keeps
+it stopped across enable/disable toggles of the HUD.) The card stays below the stock UI (GFX0
+order 2, GFX1 order 1, or order 0 below GFX0 order 1 after a live `dji_arhome` restart) and is
+hidden immediately when core.display's overlay gate says the UI is busy (menus, dialogs,
+popups, quick bar, app lease). If the HAL handle, GFX1 or `dji_arhome` is unavailable, the
+mod falls back to the official `core.display` overlay card (`run/display/overlay`, one card
+per UI frame).
+
+In the logs, `output: direct GFX1 plane 6, 960x1080 at 480,0, vsync-paced` (or the fallback
+`output: direct GFX1 unavailable; using core.display overlay`) shows the active path, and
+`panel clock` reports the refresh period the filter is using. The debug attitude line ends with
+`direct pushed/popped/dropped`: pushed counts frames handed to GFX1, popped counts frames the
+display released through the frame-cycle callback, and dropped counts late recycled buffers
+(0 when keeping up with every panel frame).
 
 ## Requirements
 
