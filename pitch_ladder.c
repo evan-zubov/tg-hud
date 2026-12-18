@@ -55,6 +55,26 @@ TG_MOD("evan_zubov_pitch_ladder");
 
 static const tg_host *H;
 static const tg_display_api *D;
+
+/* core.display 1.2.0 / SDK 1.2.0 extends tg_display_api with the overlay-card calls.
+ * Keep this standalone mod compilable against older platform headers that do not
+ * declare them yet (the manifest still requires core.display ^1.2.0 at runtime):
+ * the first four service pointers are unchanged, so the same service pointer can
+ * be viewed through this layout. */
+typedef struct {
+    unsigned long (*frames)(void);
+    int (*gui_plane)(void);
+    int (*gui_hidden)(void);
+    int (*ui_post)(void (*fn)(void *arg), void *arg);
+    struct tg_overlay *(*overlay_open)(int x, int y, int w, int h);
+    int (*overlay_draw)(struct tg_overlay *card, const void *pixels, int pitch);
+    void (*overlay_close)(struct tg_overlay *card);
+} pitch_ladder_display_api;
+
+static inline const pitch_ladder_display_api *display_overlay_api(void) {
+    return (const pitch_ladder_display_api *)D;
+}
+
 static char g_status_path[512];
 
 /* Where the attitude comes from. AIRCRAFT: the flight controller's OSD readout, the only aircraft
@@ -857,20 +877,21 @@ typedef struct {
 static job g_job[2];
 static uint32_t *g_buf[2];
 static struct {
-    tg_overlay *card;             /* UI thread only */
+    struct tg_overlay *card;      /* UI thread only */
 } g_ovs;
 
 static void apply_frame(void *arg) {
     job *j = arg;
-    if (!g_ovs.card) g_ovs.card = D->overlay_open(CARD_X, CARD_Y, CARD_W, CARD_H);
-    if (g_ovs.card) D->overlay_draw(g_ovs.card, j->px, CARD_W * 4);
+    if (!g_ovs.card)
+        g_ovs.card = display_overlay_api()->overlay_open(CARD_X, CARD_Y, CARD_W, CARD_H);
+    if (g_ovs.card) display_overlay_api()->overlay_draw(g_ovs.card, j->px, CARD_W * 4);
     __atomic_store_n(&j->busy, 0, __ATOMIC_RELEASE);
 }
 
 static void apply_close(void *arg) {
     (void)arg;
     if (g_ovs.card) {
-        D->overlay_close(g_ovs.card);
+        display_overlay_api()->overlay_close(g_ovs.card);
         g_ovs.card = NULL;
     }
 }

@@ -38,10 +38,11 @@ while a DJI menu, panel or another app's picture is shown.
 > **Platform note:** The Pitch Ladder uses the version-3 overlay-card API
 > (`overlay_open`, `overlay_draw`, `overlay_close`) introduced in SDK `1.2.0` /
 > `core.display 1.2.0` (in the `evan-zubov/tinkerglass` fork at the time of porting).
-> The reusable workflow pinned in `.github/workflows/ci.yml` currently points at the
-> `tinkerglass-org/tinkerglass` commit `57ef715...` (SDK `1.1.0`, `core.display 1.1.0`),
-> which predates that API; update the pinned platform ref once the overlay-card API is
-> available upstream or when building against a platform ref that includes it.
+> To remain buildable in standalone CI against older platform headers that do not yet
+> declare those fields, `pitch_ladder.c` reads them through the layout-compatible
+> `pitch_ladder_display_api` view of the same display service pointer; `mod.json`
+> still requires `core.display ^1.2.0`, so the mod only loads on a platform with the
+> overlay-card API.
 
 ## Settings
 
