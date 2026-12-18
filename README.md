@@ -42,8 +42,9 @@ so the card advances in step with the goggles' GUI instead of beating against it
 free-running timer; if the UI is idle for 250 ms it publishes one card anyway, and without
 the frame counter it falls back to the `frame_ms = 16` timer. The pitch/roll attitude is
 linearly interpolated between source updates (OSD readout or head-IMU samples) and then
-low-pass filtered with the `smooth_ms = 150` time constant to suppress noise, so the ladder
-position changes smoothly on every rendered frame.
+filtered with a One Euro filter (`min_cutoff = 1.0` Hz at rest, `beta = 0.02` Hz per deg/s of
+angular rate, `d_cutoff = 1.0` Hz on the speed estimate) so noise is suppressed at rest while
+fast maneuvers pass with little lag; the ladder position changes smoothly on every frame.
 
 The picture is a real composited overlay card published through the official
 `core.display` overlay-file mechanism (`run/display/overlay` in `tg_popup.h` format while

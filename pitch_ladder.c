@@ -53,7 +53,9 @@ TG_MOD("evan_zubov_hud");
 #define CARD_Y ((TG_SCREEN_H - CARD_H) / 2)
 #define FRAME_MS TG_PITCH_LADDER_FRAME_MS
 #define STALL_MS 250                     /* UI idle this long: publish one card anyway */
-#define SMOOTH_MS TG_PITCH_LADDER_SMOOTH_MS
+#define OE_MIN_CUTOFF ((float)TG_PITCH_LADDER_MIN_CUTOFF)   /* Hz: cutoff at rest */
+#define OE_BETA ((float)TG_PITCH_LADDER_BETA)               /* cutoff gain per deg/s */
+#define OE_D_CUTOFF ((float)TG_PITCH_LADDER_D_CUTOFF)       /* Hz: cutoff of the speed estimate */
 #define STALE_US ((uint64_t)TG_PITCH_LADDER_STALE_MS * 1000u)
 #define OSD_STALE_US 3000000u                /* no OSD message for this long: no attitude */
 #define RETRY_MS TG_PITCH_LADDER_HUB_RETRY_MS
@@ -985,14 +987,29 @@ static void attitude_sample(const attitude_interp *s, uint64_t t_us, float *pitc
     *roll = r;
 }
 
-/* Exponential low-pass filter on the interpolated attitude: suppresses readout noise and
- * residual jitter without delaying a step more than SMOOTH_MS. Roll is smoothed along the
- * shortest arc so a wrap across +/-180 deg does not swing the ladder around. */
+/* One Euro filter on the interpolated attitude: at rest the cutoff is OE_MIN_CUTOFF
+ * (strong noise suppression); as the angular rate grows the cutoff rises by OE_BETA * |rate|,
+ * so fast maneuvers pass with little lag. Roll uses shortest-arc differences so a wrap across
+ * +/-180 deg does not swing the ladder around. */
 typedef struct {
     int valid;
     uint64_t t_us;
-    float pitch, roll;
+    float pitch, roll;              /* filtered angle, degrees */
+    float prev_pitch, prev_roll;    /* last input, for the derivative */
+    float d_pitch, d_roll;          /* filtered derivative, deg/s */
 } attitude_smooth;
+
+static float oe_alpha(float cutoff_hz, float dt) {
+    if (cutoff_hz <= 0.f) return 1.f;
+    const float tau = 1.f / (2.f * 3.14159265f * cutoff_hz);
+    return dt / (dt + tau);
+}
+
+static float oe_wrap(float d) {
+    while (d > 180.f) d -= 360.f;
+    while (d < -180.f) d += 360.f;
+    return d;
+}
 
 static void attitude_smooth_reset(attitude_smooth *s) { s->valid = 0; }
 
@@ -1000,26 +1017,31 @@ static void attitude_smooth_step(attitude_smooth *s, float pitch, float roll, ui
     if (!s->valid) {
         s->valid = 1;
         s->t_us = t_us;
-        s->pitch = pitch;
-        s->roll = roll;
+        s->pitch = s->prev_pitch = pitch;
+        s->roll = s->prev_roll = roll;
+        s->d_pitch = s->d_roll = 0.f;
         return;
     }
     if (t_us <= s->t_us) return;
     float dt = (float)(t_us - s->t_us) / 1000000.f;
     s->t_us = t_us;
     if (dt > 0.5f) {                    /* a long gap: snap instead of sweeping */
-        s->pitch = pitch;
-        s->roll = roll;
+        s->pitch = s->prev_pitch = pitch;
+        s->roll = s->prev_roll = roll;
+        s->d_pitch = s->d_roll = 0.f;
         return;
     }
-    float a = 1.f - expf(-dt * 1000.f / (float)SMOOTH_MS);
-    s->pitch += (pitch - s->pitch) * a;
-    float d = roll - s->roll;
-    while (d > 180.f) d -= 360.f;
-    while (d < -180.f) d += 360.f;
-    s->roll += d * a;
+    const float ad = oe_alpha(OE_D_CUTOFF, dt);
+    s->d_pitch += ((pitch - s->prev_pitch) / dt - s->d_pitch) * ad;
+    s->d_roll += (oe_wrap(roll - s->prev_roll) / dt - s->d_roll) * ad;
+    const float ap = oe_alpha(OE_MIN_CUTOFF + OE_BETA * fabsf(s->d_pitch), dt);
+    const float ar = oe_alpha(OE_MIN_CUTOFF + OE_BETA * fabsf(s->d_roll), dt);
+    s->pitch += (pitch - s->pitch) * ap;
+    s->roll += oe_wrap(roll - s->roll) * ar;
     while (s->roll > 180.f) s->roll -= 360.f;
     while (s->roll < -180.f) s->roll += 360.f;
+    s->prev_pitch = pitch;
+    s->prev_roll = roll;
 }
 
 /* ---- the worker: attitude source and renderer ------------------------------ */
@@ -1079,8 +1101,9 @@ static void *worker(void *arg) {
                 status_set(LADDER_ACTIVE_AIRCRAFT);
                 if (now - last_debug >= 1000000) {
                     last_debug = now;
-                    TG_LOG(H, TG_DEBUG, "aircraft attitude: pitch %+.1f roll %+.1f (OSD %+.1f/%+.1f, %u messages, batt %d%% thr %d%%, %lu renders, %lu UI frames)",
-                           (double)sm.pitch, (double)sm.roll, (double)p, (double)r, osd_n,
+                    TG_LOG(H, TG_DEBUG, "aircraft attitude: pitch %+.1f roll %+.1f (OSD %+.1f/%+.1f, rate %+.0f/%+.0f deg/s, %u messages, batt %d%% thr %d%%, %lu renders, %lu UI frames)",
+                           (double)sm.pitch, (double)sm.roll, (double)p, (double)r,
+                           (double)sm.d_pitch, (double)sm.d_roll, osd_n,
                            __atomic_load_n(&g_batt_pct, __ATOMIC_RELAXED),
                            __atomic_load_n(&g_thr_pct, __ATOMIC_RELAXED) >= 0
                                ? __atomic_load_n(&g_thr_pct, __ATOMIC_RELAXED) : rc_throttle(),
