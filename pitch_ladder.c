@@ -72,17 +72,42 @@ enum { SRC_AIRCRAFT, SRC_HEAD };
 
 /* The settings, written by tg_mod_changed (the loader's watcher thread), read by the worker. */
 static int g_enabled = 1, g_span = 30, g_width = 50, g_opacity = 100, g_gauges = 1, g_labels = 1, g_source = SRC_AIRCRAFT;
-static int g_flip_pitch = 0, g_flip_roll = 0, g_cam = 0, g_angle = 0;
+static int g_flip_pitch = 0, g_flip_roll = 0, g_angle = 0;
 
-/* Same camera presets as Flight Path Vector: vertical FOV for the 16:9 live view. */
-static const struct {
-    const char *name;
-    float h, v;
-} CAMERAS[] = {
-    { "O4", 110.4f, 78.0f },
-    { "O4 Pro", 151.5f, 131.3f },
+/* Projection presets: camera model x live-view aspect ratio.
+ *
+ * The 16:9 entries are the same vertical FOV presets as DJI's Flight Path Vector. A 4:3 view
+ * uses the full sensor height at the same horizontal FOV: in a rectilinear camera the vertical
+ * tangent grows by 4/3, so tan(v43/2) = 4/3 * tan(v169/2). The horizontal FOV is unchanged. */
+enum { CAM_O4 = 0, CAM_O4_PRO = 1, CAM_COUNT = 2 };
+enum { ASPECT_16_9 = 0, ASPECT_4_3 = 1, ASPECT_COUNT = 2 };
+enum { PROJ_O4_169 = 0, PROJ_O4_43, PROJ_O4P_169, PROJ_O4P_43, PROJ_FALLBACK, PROJ_COUNT };
+
+typedef struct {
+    const char *camera;
+    const char *aspect;
+    float hfov, vfov;               /* degrees */
+} projection;
+
+static const projection PROJECTIONS[PROJ_COUNT] = {
+    [PROJ_O4_169]  = { "O4", "16:9",      110.4f,  78.0f },
+    [PROJ_O4_43]   = { "O4", "4:3",       110.4f,  94.4f },
+    [PROJ_O4P_169] = { "O4 Pro", "16:9",  151.5f, 131.3f },
+    [PROJ_O4P_43]  = { "O4 Pro", "4:3",   151.5f, 142.5f },
+    [PROJ_FALLBACK] = { "O4", "16:9",     110.4f,  78.0f },   /* unknown camera/aspect */
 };
-#define NCAM ((int)(sizeof CAMERAS / sizeof CAMERAS[0]))
+static const int PROJ_TABLE[CAM_COUNT][ASPECT_COUNT] = {
+    [CAM_O4]     = { [ASPECT_16_9] = PROJ_O4_169,  [ASPECT_4_3] = PROJ_O4_43 },
+    [CAM_O4_PRO] = { [ASPECT_16_9] = PROJ_O4P_169, [ASPECT_4_3] = PROJ_O4P_43 },
+};
+static volatile int g_proj = PROJ_FALLBACK;   /* index into PROJECTIONS, detected at run time */
+
+/* Raw camera/aspect values detected on the UI thread, for the log and the selection. */
+static volatile int g_det_product = -1, g_det_aircraft = -1, g_det_connected = -1;
+static volatile int g_det_vt_aspect = -1, g_det_video_ratio = -1, g_det_hdvt_aspect = -1, g_det_cam_ratio = -1;
+static volatile int g_det_cam = -1, g_det_aspect = -1;
+static volatile int g_det_queued;
+static void ui_detect(void *arg);
 static int g_worker_source = SRC_AIRCRAFT;
 
 /* Start and stop are ordered by this mutex: tg_mod_changed is the only writer. */
@@ -526,7 +551,7 @@ static void gauge(canvas *c, float x, float y0, float y1, int pct, int red_high)
 /* HUD style: thin white lines, rungs that reach towards the edges with a small tick at their
  * inner end pointing at the horizon, small numbers just outside the outer ends, and the fixed
  * waterline symbol (a circle on a line, with a tick above it) in the middle. */
-static void render(uint32_t *px, float pitch, float roll, int cam, int angle, int span, int width, int opacity, int labels,
+static void render(uint32_t *px, float pitch, float roll, int proj_idx, int angle, int span, int width, int opacity, int labels,
                    int gauges, int batt, int thr) {
     canvas c = { px, CARD_W, CARD_H };
     memset(px, 0, (size_t)CARD_W * (size_t)CARD_H * 4u);
@@ -536,10 +561,10 @@ static void render(uint32_t *px, float pitch, float roll, int cam, int angle, in
     HUD.r = (float)TINTS[tint].r / 255.f;
     HUD.g = (float)TINTS[tint].g / 255.f;
     HUD.b = (float)TINTS[tint].b / 255.f;
-    if (cam < 0 || cam >= NCAM) cam = 0;
+    if (proj_idx < 0 || proj_idx >= PROJ_COUNT) proj_idx = PROJ_FALLBACK;
 
     const float k_rad = 0.01745329252f;
-    const float vhalf = CAMERAS[cam].v * 0.5f * k_rad;
+    const float vhalf = PROJECTIONS[proj_idx].vfov * 0.5f * k_rad;
     const float tanv = tanf(vhalf);
     const float rad = -roll * k_rad;
     frame f = { (float)CARD_W * 0.5f, (float)CARD_H * 0.5f, sinf(rad), cosf(rad) };
@@ -1059,7 +1084,7 @@ static void *worker(void *arg) {
     int raw_valid = 0, have = 0, seen_push = 0;
     uint64_t last_debug = 0, lost_since = 0;
     unsigned long last_ui_frames = 0;
-    long long last_due_ms = 0;
+    long long last_due_ms = 0, last_detect_ms = 0;
     int seen_sync = 0;
     unsigned long render_count = 0;
 
@@ -1198,6 +1223,12 @@ static void *worker(void *arg) {
          * write one card anyway so the next redraw picks it up; without core.display's
          * frame counter, fall back to the free-running FRAME_MS timer. */
         long long t = now_ms();
+        if (D && t - last_detect_ms >= 500) {
+            last_detect_ms = t;
+            if (!__atomic_exchange_n(&g_det_queued, 1, __ATOMIC_ACQ_REL)) {
+                if (D->ui_post(ui_detect, NULL) < 0) __atomic_store_n(&g_det_queued, 0, __ATOMIC_RELEASE);
+            }
+        }
         int due = 0, from_frame = 0;
         if (D) {
             unsigned long uf = D->frames();
@@ -1239,7 +1270,7 @@ static void *worker(void *arg) {
             }
             if (g_ov.map) {
                 int angle = src == SRC_AIRCRAFT ? __atomic_load_n(&g_angle, __ATOMIC_RELAXED) : 0;
-                render(g_frame, pitch, roll, __atomic_load_n(&g_cam, __ATOMIC_RELAXED), angle,
+                render(g_frame, pitch, roll, __atomic_load_n(&g_proj, __ATOMIC_RELAXED), angle,
                        __atomic_load_n(&g_span, __ATOMIC_RELAXED),
                        __atomic_load_n(&g_width, __ATOMIC_RELAXED), __atomic_load_n(&g_opacity, __ATOMIC_RELAXED),
                        __atomic_load_n(&g_labels, __ATOMIC_RELAXED),
@@ -1436,6 +1467,172 @@ static void tint_reload_view_ui(void *arg) {
 }
 
 
+
+/* ---- camera and aspect ratio: detected from DJI's own UI objects ------------- */
+
+/* DJI's stock UI holds the linked aircraft's product type and the live view's aspect ratio as
+ * Embedded Wizard value bindings. They are read on the UI thread (EW objects are not
+ * thread-safe) and turned into a projection index. Product types 140 and 141 are the O4 Air
+ * Unit and the O4 Air Unit Pro (the same table the goggles' Select Aircraft list uses); any
+ * other aircraft, or an aspect value we do not recognise, selects the fallback projection. */
+
+typedef struct {
+    void *(*auto_object)(void *, void *);
+    int (*product_get)(void *);
+    int (*aircraft_get)(void *);
+    int (*vt_aspect_get)(void *);
+    int (*video_ratio_get)(void *);
+    int (*connected_get)(void *);
+    int (*hdvt_aspect)(void);
+    int (*cam_ratio)(void);
+    void *product_ref, *product_vmt;
+    void *aircraft_ref, *aircraft_vmt;
+    void *vt_aspect_ref, *vt_aspect_vmt;
+    void *video_ref, *video_vmt;
+    void *status_ref, *status_vmt;
+    int resolved;
+} detector;
+static detector g_det;
+static int g_det_logged_prod = -2, g_det_logged_aircraft = -2, g_det_logged_conn = -2;
+static int g_det_logged_vt = -2, g_det_logged_video = -2, g_det_logged_hdvt = -2, g_det_logged_cr = -2;
+static int g_proj_logged = -1;
+
+static void *det_sym(const char *name, void *fallback_lib) {
+    void *p = dlsym(RTLD_DEFAULT, name);
+    if (!p && fallback_lib) p = dlsym(fallback_lib, name);
+    return p;
+}
+
+static void detect_resolve(void) {
+    if (g_det.resolved) return;
+    void *ew = NULL, *au = NULL;
+    if (!(g_det.auto_object = dlsym(RTLD_DEFAULT, "EwGetAutoObject"))) {
+        ew = dlopen("libew_gls.so", RTLD_NOW | RTLD_LOCAL);
+        if (ew) g_det.auto_object = dlsym(ew, "EwGetAutoObject");
+    }
+    if (!g_det.auto_object) return;                 /* EW not loaded yet: try again later */
+    if (!ew) ew = dlopen("libew_gls.so", RTLD_NOW | RTLD_LOCAL);
+    au = dlopen("libapp_util.so", RTLD_NOW | RTLD_LOCAL);
+
+    g_det.product_ref = det_sym("DeviceMiscgProductType", ew);
+    g_det.product_vmt = det_sym("__vmt_DeviceMiscProductType", ew);
+    g_det.product_get = (int (*)(void *))det_sym("DeviceMiscProductType_OnGetValue", ew);
+    if (!g_det.product_get)
+        g_det.product_get = (int (*)(void *))det_sym("DeviceMiscProductType__OnGetValue", ew);
+
+    g_det.aircraft_ref = det_sym("DeviceSYSModegAircraftType", ew);
+    g_det.aircraft_vmt = det_sym("__vmt_DeviceSYSModeAircraftType", ew);
+    g_det.aircraft_get = (int (*)(void *))det_sym("DeviceSYSModeAircraftType_OnGetValue", ew);
+    if (!g_det.aircraft_get)
+        g_det.aircraft_get = (int (*)(void *))det_sym("DeviceSYSModeAircraftType__OnGetValue", ew);
+
+    g_det.vt_aspect_ref = det_sym("DeviceVTgAspectRatio", ew);
+    g_det.vt_aspect_vmt = det_sym("__vmt_DeviceVTAspectRatio", ew);
+    g_det.vt_aspect_get = (int (*)(void *))det_sym("DeviceVTAspectRatio_OnGetValue", ew);
+    if (!g_det.vt_aspect_get)
+        g_det.vt_aspect_get = (int (*)(void *))det_sym("DeviceVTAspectRatio__OnGetValue", ew);
+
+    g_det.video_ref = det_sym("DeviceCameragCameraVideo", ew);
+    g_det.video_vmt = det_sym("__vmt_DeviceCameraCameraVideo", ew);
+    g_det.video_ratio_get = (int (*)(void *))det_sym("DeviceCameraCameraVideo_OnGetVideoRatioIndex", ew);
+    if (!g_det.video_ratio_get)
+        g_det.video_ratio_get = (int (*)(void *))det_sym("DeviceCameraCameraVideo__OnGetVideoRatioIndex", ew);
+
+    g_det.status_ref = det_sym("DuOSDgCommonStatus", ew);
+    g_det.status_vmt = det_sym("__vmt_DuOSDCommonStatus", ew);
+    g_det.connected_get = (int (*)(void *))det_sym("DuOSDCommonStatus_OnGetIsUavConnectedProp", ew);
+    if (!g_det.connected_get)
+        g_det.connected_get = (int (*)(void *))det_sym("DuOSDCommonStatus__OnGetIsUavConnectedProp", ew);
+
+    g_det.hdvt_aspect = (int (*)(void))det_sym("hdvt_get_aspect_ratio", au);
+    g_det.cam_ratio = (int (*)(void))det_sym("camctrl_get_video_ratio_wrap", au);
+    g_det.resolved = 1;
+}
+
+static int det_obj_int(void *(*ao)(void *, void *), void *ref, void *vmt, int (*get)(void *)) {
+    if (!ao || !ref || !vmt || !get) return -1;
+    void *o = ao(ref, vmt);
+    return o ? get(o) : -1;
+}
+
+/* Map the raw aspect values seen in the UI to ASPECT_*. On fw 01.00.1600 the camera's Video
+ * Ratio index (DeviceCameraCameraVideo, mirrored by camctrl_get_video_ratio_wrap) is 2 for
+ * 16:9 and 1 for 4:3; DeviceVTAspectRatio / hdvt_get_aspect_ratio stayed 0 in both modes. */
+static int aspect_decode(int vt_aspect, int video_ratio, int hdvt_aspect, int cam_ratio) {
+    (void)vt_aspect; (void)hdvt_aspect;
+    int v = video_ratio >= 0 ? video_ratio : cam_ratio;
+    if (v == 1) return ASPECT_4_3;
+    if (v == 2) return ASPECT_16_9;
+    return -1;
+}
+
+static int projection_pick(int cam, int aspect) {
+    if (cam >= 0 && cam < CAM_COUNT && aspect >= 0 && aspect < ASPECT_COUNT)
+        return PROJ_TABLE[cam][aspect];
+    if (cam >= 0 && cam < CAM_COUNT) return PROJ_TABLE[cam][ASPECT_16_9];
+    if (aspect >= 0 && aspect < ASPECT_COUNT) return PROJ_TABLE[CAM_O4][aspect];
+    return PROJ_FALLBACK;
+}
+
+static const char *aspect_name(int aspect) {
+    return aspect == ASPECT_4_3 ? "4:3" : aspect == ASPECT_16_9 ? "16:9" : "unknown";
+}
+
+static void ui_detect(void *arg) {
+    (void)arg;
+    detect_resolve();
+    int prod = -1, aircraft = -1, conn = -1, vt = -1, video = -1, hdvt = -1, cr = -1;
+    if (g_det.auto_object) {
+        prod = det_obj_int(g_det.auto_object, g_det.product_ref, g_det.product_vmt, g_det.product_get);
+        aircraft = det_obj_int(g_det.auto_object, g_det.aircraft_ref, g_det.aircraft_vmt, g_det.aircraft_get);
+        conn = det_obj_int(g_det.auto_object, g_det.status_ref, g_det.status_vmt, g_det.connected_get);
+        vt = det_obj_int(g_det.auto_object, g_det.vt_aspect_ref, g_det.vt_aspect_vmt, g_det.vt_aspect_get);
+        video = det_obj_int(g_det.auto_object, g_det.video_ref, g_det.video_vmt, g_det.video_ratio_get);
+    }
+    if (g_det.hdvt_aspect) hdvt = g_det.hdvt_aspect();
+    if (g_det.cam_ratio) cr = g_det.cam_ratio();
+
+    int cam = -1;
+    if (prod == 140) cam = CAM_O4;
+    else if (prod == 141) cam = CAM_O4_PRO;
+    int aspect = aspect_decode(vt, video, hdvt, cr);
+    int proj = projection_pick(cam, aspect);
+
+    __atomic_store_n(&g_det_product, prod, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_det_aircraft, aircraft, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_det_connected, conn, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_det_vt_aspect, vt, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_det_video_ratio, video, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_det_hdvt_aspect, hdvt, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_det_cam_ratio, cr, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_det_cam, cam, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_det_aspect, aspect, __ATOMIC_RELAXED);
+
+    if (prod != g_det_logged_prod || aircraft != g_det_logged_aircraft || conn != g_det_logged_conn ||
+        vt != g_det_logged_vt || video != g_det_logged_video || hdvt != g_det_logged_hdvt ||
+        cr != g_det_logged_cr) {
+        g_det_logged_prod = prod;
+        g_det_logged_aircraft = aircraft;
+        g_det_logged_conn = conn;
+        g_det_logged_vt = vt;
+        g_det_logged_video = video;
+        g_det_logged_hdvt = hdvt;
+        g_det_logged_cr = cr;
+        TG_LOG(H, TG_INFO,
+               "camera detect: product=%d aircraft=%d connected=%d vt_aspect=%d video_ratio=%d hdvt_aspect=%d cam_ratio=%d -> camera=%s aspect=%s",
+               prod, aircraft, conn, vt, video, hdvt, cr,
+               cam == CAM_O4 ? "O4" : cam == CAM_O4_PRO ? "O4 Pro" : "unknown", aspect_name(aspect));
+    }
+    if (proj != __atomic_load_n(&g_proj, __ATOMIC_RELAXED) || proj != g_proj_logged) {
+        const int exact = cam >= 0 && cam < CAM_COUNT && aspect >= 0 && aspect < ASPECT_COUNT;
+        g_proj_logged = proj;
+        __atomic_store_n(&g_proj, proj, __ATOMIC_RELAXED);
+        TG_LOG(H, TG_INFO, "projection: %s %s, vertical FOV %.1f deg%s", PROJECTIONS[proj].camera,
+               PROJECTIONS[proj].aspect, (double)PROJECTIONS[proj].vfov, exact ? "" : " (fallback)");
+    }
+    __atomic_store_n(&g_det_queued, 0, __ATOMIC_RELEASE);
+}
+
 /* ---- settings and start/stop ----------------------------------------------- */
 
 static void read_config(void) {
@@ -1463,11 +1660,6 @@ static void read_config(void) {
     int labels = H->cfg_get(NULL, "labels", v, sizeof v) <= 0 || v[0] == '1';
     int source = SRC_AIRCRAFT;
     if (H->cfg_get(NULL, "source", v, sizeof v) > 0 && !strcmp(v, "Head")) source = SRC_HEAD;
-    char camera[32] = "O4";
-    if (H->cfg_get(NULL, "camera", camera, sizeof camera) <= 0) snprintf(camera, sizeof camera, "O4");
-    int cam = 0;
-    for (int i = 0; i < NCAM; i++)
-        if (!strcmp(camera, CAMERAS[i].name)) cam = i;
     int angle = 0;
     if (H->cfg_get(NULL, "angle", v, sizeof v) > 0) angle = atoi(v);
     if (angle < -30) angle = -30;
@@ -1487,7 +1679,6 @@ static void read_config(void) {
     __atomic_store_n(&g_gauges, gauges, __ATOMIC_RELAXED);
     __atomic_store_n(&g_labels, labels, __ATOMIC_RELAXED);
     __atomic_store_n(&g_source, source, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_cam, cam, __ATOMIC_RELAXED);
     __atomic_store_n(&g_angle, angle, __ATOMIC_RELAXED);
     __atomic_store_n(&g_flip_pitch, flip_pitch, __ATOMIC_RELAXED);
     __atomic_store_n(&g_flip_roll, flip_roll, __ATOMIC_RELAXED);
@@ -1509,6 +1700,7 @@ static int start_worker(void) {
         }
     }
     __atomic_store_n(&g_stop, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_det_queued, 0, __ATOMIC_RELEASE);
     g_worker_source = __atomic_load_n(&g_source, __ATOMIC_RELAXED);
     if (pthread_create(&g_thread, NULL, worker, NULL) != 0) {
         TG_LOG(H, TG_ERROR, "cannot start the attitude thread");

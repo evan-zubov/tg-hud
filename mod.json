@@ -19,7 +19,7 @@
   "default": false,
   "capabilities": [
     "Draws a pitch ladder over the goggles' picture",
-    "Scales the ladder with the selected camera's vertical FOV",
+    "Scales the ladder with the connected camera and the live-view aspect ratio",
     "Reads the aircraft's pitch and roll from the flight controller's OSD"
   ],
   "requires": { "core.display": "^1.1.0", "core.hub": "^1.0.0" },
@@ -60,15 +60,6 @@
       "when": { "enabled": [true] },
       "help": "Aircraft: the pitch and roll the flight controller prints to its OSD (turn those readouts on in its OSD layout). Head: the goggles' own IMU, when the OSD has no such readout."
     },
-    "camera": {
-      "type": "enum",
-      "label": "Camera FOV",
-      "default": "O4",
-      "options": ["O4", "O4 Pro"],
-      "live": true,
-      "when": { "enabled": [true] },
-      "help": "The same vertical FOV presets as Flight Path Vector: O4 78.0 deg, O4 Pro 131.3 deg. Match the camera selected there so the ladder and the marker share one scale."
-    },
     "angle": {
       "type": "int",
       "label": "Camera uptilt",
@@ -91,7 +82,7 @@
       "unit": "deg",
       "live": true,
       "when": { "enabled": [true] },
-      "help": "How many degrees of pitch above and below the horizon to draw. The spacing follows the selected camera's vertical FOV, so it matches the flight-path vector."
+      "help": "How many degrees of pitch above and below the horizon to draw. The spacing follows the connected camera and live-view aspect ratio's vertical FOV."
     },
     "width": {
       "type": "int",

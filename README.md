@@ -31,8 +31,24 @@ mods avoids colliding with the built-in `pitch_ladder` mod).
   OSD inside DJI's process (turn on the pitch and roll readouts in the Betaflight/INAV OSD
   layout); nothing is sent on the bus and DJI's head tracking keeps working. `Head` mode
   uses the goggles' own IMU from `core.hub` for aircraft whose OSD has no such readout.
-- Scales the ladder with the selected camera's vertical FOV (O4 78.0° / O4 Pro 131.3°) and
-  shifts it for camera uptilt, matching Flight Path Vector.
+- Detects the connected camera (O4 Air Unit `140` / O4 Air Unit Pro `141`, from DJI's own UI
+  value binding) and the selected live-view aspect ratio (`16:9` / `4:3`, from the camera's
+  Video Ratio binding), then scales the ladder with the matching vertical FOV and shifts it
+  for camera uptilt. The projection table is:
+
+  | Camera | Aspect | Horizontal FOV | Vertical FOV |
+  |---|---|---|---|
+  | O4 | 16:9 | 110.4° | 78.0° |
+  | O4 | 4:3 | 110.4° | 94.4° |
+  | O4 Pro | 16:9 | 151.5° | 131.3° |
+  | O4 Pro | 4:3 | 151.5° | 142.5° |
+  | fallback (unknown camera/aspect) | 16:9 | 110.4° | 78.0° |
+
+  The 16:9 values are the Flight Path Vector presets. A 4:3 frame uses the full sensor height
+  at the same horizontal FOV, so `tan(v43/2) = 4/3 · tan(v169/2)`. For an unknown camera the
+  O4 row is used; an unknown aspect assumes 16:9; if both are unknown the fallback is O4 16:9.
+  The selection is live: switching Aspect Ratio in DJI's camera settings updates the ladder
+  within half a second.
 - Degree labels use the goggles' own OSD font through Embedded Wizard, falling back to
   built-in seven-segment vector digits. Colour matching with the flight controller's OSD is
   intentionally not coupled to other mods for now.
@@ -64,7 +80,6 @@ panel or another app's picture is shown.
 | `enabled` | bool | `true` | Draw the ladder. |
 | `color` | enum | `white` | Flight-OSD and HUD tint: `green` (`#38FF7A`), `orange` (`#FF9A28`), `white`. |
 | `source` | enum | `Aircraft` | `Aircraft` = FC OSD pitch/roll; `Head` = goggles IMU. |
-| `camera` | enum | `O4` | Vertical FOV preset: `O4` (78.0°) or `O4 Pro` (131.3°). |
 | `angle` | int | `0` | Camera uptilt in degrees (`-30…60`), Aircraft mode only. |
 | `span` | int | `30` | Degrees of pitch above/below the horizon to draw (`10…40`). |
 | `width` | int | `50` | Ladder width in % (`10…100`). |
