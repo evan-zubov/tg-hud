@@ -1170,7 +1170,7 @@ static void render(uint32_t *px, float pitch, float roll, int proj_idx, int angl
     float alt = tv ? tv->alt : 0.f;
     alt_scale_for(alt_unit, &sc);
     if (alt_ok) format_alt_value(tape_text, sizeof tape_text, (int32_t)lrintf(alt * 100.f), alt_dec);
-    vertical_tape(&c, 784.f, 838.f, 1, 1, alt_ok, alt, &sc,
+    vertical_tape(&c, 784.f, 838.f, 1, 0, alt_ok, alt, &sc,
                   alt_ok ? tape_text : "---", lh);
 
     int hdg_ok = tv && tv->hdg_ok;
