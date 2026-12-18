@@ -1004,9 +1004,11 @@ static void render(uint32_t *px, float pitch, float roll, int proj_idx, int angl
     }
     heading_tape(&c, hdg_ok, hdg, hdg_ok ? tape_text : "---", lh);
 
-    /* battery (voltage) and throttle bars sit just below the tape arrows, centred on them */
+    /* Battery (voltage) and throttle bars: their percentage label sits on the same level as
+     * the lower end of the vertical speed/altitude tapes. */
     if (gauges) {
-        const float gy0 = (float)CARD_H * 0.5f + 28.f, gy1 = gy0 + 132.f;
+        const float tape_bottom = (float)CARD_H * 0.5f + 238.f;
+        const float gy1 = tape_bottom - (lh * 0.5f + 8.f), gy0 = gy1 - 132.f;
         gauge(&c, 60.f, gy0, gy1, batt, 0);
         gauge(&c, 898.f, gy0, gy1, thr, 1);
     }

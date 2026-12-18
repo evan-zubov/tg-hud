@@ -28,9 +28,10 @@ mods avoids colliding with the built-in `pitch_ladder` mod).
   digits. Place the source elements anywhere in Betaflight's OSD layout: the mod scans the
   whole canvas; moving the source elements away from the tapes avoids them showing through
   the HUD (the FC OSD is on the plane above and is still drawn by DJI).
-- Adds vertical bars just below the speed and altitude pointers for battery/voltage (left,
-  from pack voltage 2.5–4.2 V) and throttle stick (right) as percentages, shifting from the
-  selected colour to red as the battery empties or the throttle nears full.
+- Adds vertical bars below the speed and altitude pointers for battery/voltage (left, from
+  pack voltage 2.5–4.2 V) and throttle stick (right) as percentages, with their labels level
+  with the lower end of the tapes; they shift from the selected colour to red as the battery
+  empties or the throttle nears full.
 - **Flight-OSD tint at plugin level:** the `color` setting selects `green` (`#38FF7A`),
   `orange` (`#FF9A28`) or `white` (DJI's white). The plugin applies it to its own HUD and
   interposes `EwLoadResource` to recolour DJI's original flight-controller OSD atlases
