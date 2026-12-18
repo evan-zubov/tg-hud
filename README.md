@@ -14,9 +14,20 @@ mods avoids colliding with the built-in `pitch_ladder` mod).
 - Draws a HUD-style pitch ladder in the selected OSD colour (default white): horizon line,
   10° pitch rungs above and below it (dashed below the horizon), claws at the inner ends,
   degree labels outside, and the fixed flight-path/waterline symbol in the middle.
-- Adds vertical side bars for battery (left, from pack voltage 2.5–4.2 V) and throttle stick
-  (right) as percentages, shifting from the selected colour to red as the battery empties or
-  the throttle nears full.
+- Adds F-16 style scrolling tapes: airspeed on the left, altitude on the right and heading
+  across the top. Each tape has a sliding scale of ticks and numbers and a fixed pentagonal
+  pointer with a semi-transparent fill, the current value and a sharp tip pointing at the
+  value on the scale. The source values are read from the flight controller's OSD canvas
+  using the Betaflight symbols (`src/main/drivers/osd_symbols.h`): speed after `SYM_SPEED`
+  (`0x70`, unit `SYM_KPH` `0x9E` / `SYM_MPH` `0x9D`, plus the older `0x7D/0x7E/0x9F/0x99`
+  unit glyphs), altitude after `SYM_ALTITUDE` (`0x7F`, unit `SYM_M` `0x0C` / `SYM_FT`
+  `0x0F`), and the numeric heading element's direction arrow (`0x60–0x6F`) followed by three
+  digits. Place the source elements anywhere in Betaflight's OSD layout: the mod scans the
+  whole canvas; moving the source elements away from the tapes avoids them showing through
+  the HUD (the FC OSD is on the plane above and is still drawn by DJI).
+- Adds vertical bars in the bottom corners for battery (left, from pack voltage 2.5–4.2 V)
+  and throttle stick (right) as percentages, shifting from the selected colour to red as the
+  battery empties or the throttle nears full.
 - **Flight-OSD tint at plugin level:** the `color` setting selects `green` (`#38FF7A`),
   `orange` (`#FF9A28`) or `white` (DJI's white). The plugin applies it to its own HUD and
   interposes `EwLoadResource` to recolour DJI's original flight-controller OSD atlases
@@ -82,7 +93,9 @@ In the logs, `output: direct GFX1 plane 6, 960x1080 at 480,0, vsync-paced` (or t
 `panel clock` reports the refresh period the filter is using. The debug attitude line ends with
 `direct pushed/popped/dropped`: pushed counts frames handed to GFX1, popped counts frames the
 display released through the frame-cycle callback, and dropped counts late recycled buffers
-(0 when keeping up with every panel frame).
+(0 when keeping up with every panel frame). It also reports the parsed OSD tape readouts
+(`OSD spd … alt … hdg …`), with `-` for an element that is missing or shows dashes (for
+example GPS speed before a GPS fix).
 
 ## Requirements
 

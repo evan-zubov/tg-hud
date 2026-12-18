@@ -78,6 +78,13 @@ enum { SRC_AIRCRAFT, SRC_HEAD };
 static int g_enabled = 1, g_span = 30, g_width = 50, g_opacity = 100, g_gauges = 1, g_labels = 1, g_source = SRC_AIRCRAFT;
 static int g_flip_pitch = 0, g_flip_roll = 0, g_angle = 0;
 
+/* OSD tape readouts, written by the OSD interposer (under g_osd_mu) and read by the renderer. */
+enum { SPEED_UNIT_KMH = 0, SPEED_UNIT_MPH, SPEED_UNIT_MS, SPEED_UNIT_FTS, SPEED_UNIT_UNKNOWN };
+enum { ALT_UNIT_M = 0, ALT_UNIT_FT, ALT_UNIT_UNKNOWN };
+static volatile int g_speed_valid, g_speed_val, g_speed_unit = SPEED_UNIT_UNKNOWN;
+static volatile int g_alt_valid, g_alt_d100, g_alt_dec, g_alt_unit = ALT_UNIT_UNKNOWN;
+static volatile int g_hdg_valid, g_hdg_val;
+
 /* Projection presets: camera model x live-view aspect ratio.
  *
  * The 16:9 entries are the same vertical FOV presets as DJI's Flight Path Vector. A 4:3 view
@@ -613,6 +620,234 @@ static void gauge(canvas *c, float x, float y0, float y1, int pct, int red_high)
     label(c, &id, text, x, y0 - (lh * 0.5f + 8.f), 13.f, lh);
 }
 
+/* ---- F-16 style scrolling tapes: speed, altitude, heading ------------------- */
+
+/* Screen-aligned text at an arbitrary height, falling back to scaled seven-segment digits. */
+static void text_center(canvas *c, float cx, float cy, const char *text, float gh) {
+    frame id = { 0.f, 0.f, 0.f, 1.f };
+    if (__atomic_load_n(&g_face, __ATOMIC_ACQUIRE)) {
+        text_draw(c, &id, text, cx, cy, gh);
+        return;
+    }
+    int n = (int)strlen(text);
+    if (n <= 0) return;
+    float sc = gh / 22.f;
+    float gw = 13.f * sc;
+    float adv = gw * 1.30f;
+    float w = (float)n * gw + (float)(n - 1) * (adv - gw);
+    float x = cx - w * 0.5f, y = cy - gh * 0.5f;
+    for (; *text; text++, x += adv) glyph(c, &id, *text, x, y, gw, gh);
+}
+
+static float text_center_width(const char *text, float gh) {
+    if (__atomic_load_n(&g_face, __ATOMIC_ACQUIRE)) return label_width(text, gh);
+    int n = (int)strlen(text);
+    if (n <= 0) return 0.f;
+    float sc = gh / 22.f;
+    float gw = 13.f * sc;
+    return ((float)n * gw + (float)(n - 1) * gw * 0.30f);
+}
+
+static void text_center_fit(canvas *c, float cx, float cy, const char *text, float gh, float maxw) {
+    float w = text_center_width(text, gh);
+    if (w > maxw && w > 0.f) gh *= maxw / w;
+    text_center(c, cx, cy, text, gh);
+}
+
+/* Convex polygon fill; the fill is straight-alpha and the outline is drawn over its edge. */
+static void fill_poly(canvas *c, const float *px, const float *py, int n, const ink *in) {
+    float ymin = py[0], ymax = py[0];
+    for (int i = 1; i < n; i++) {
+        if (py[i] < ymin) ymin = py[i];
+        if (py[i] > ymax) ymax = py[i];
+    }
+    int ya = (int)floorf(ymin), yb = (int)ceilf(ymax);
+    if (ya < 0) ya = 0;
+    if (yb >= c->h) yb = c->h - 1;
+    for (int y = ya; y <= yb; y++) {
+        float sy = (float)y + 0.5f, xs[8];
+        int m = 0;
+        for (int i = 0; i < n; i++) {
+            int j = (i + 1) % n;
+            float yi = py[i], yj = py[j];
+            if ((yi <= sy && yj > sy) || (yj <= sy && yi > sy)) {
+                float t = (sy - yi) / (yj - yi);
+                if (m < 8) xs[m++] = px[i] + t * (px[j] - px[i]);
+            }
+        }
+        for (int i = 0; i < m; i++)
+            for (int j = i + 1; j < m; j++)
+                if (xs[j] < xs[i]) { float tmp = xs[i]; xs[i] = xs[j]; xs[j] = tmp; }
+        for (int i = 0; i + 1 < m; i += 2) {
+            int x0 = (int)ceilf(xs[i] - 0.5f), x1 = (int)floorf(xs[i + 1] - 0.5f);
+            if (x0 < 0) x0 = 0;
+            if (x1 >= c->w) x1 = c->w - 1;
+            for (int x = x0; x <= x1; x++) plot(c, x, y, in, 1.f);
+        }
+    }
+}
+
+static void poly_outline(canvas *c, const float *px, const float *py, int n, float th) {
+    for (int i = 0; i < n; i++) {
+        int j = (i + 1) % n;
+        stroke(c, px[i], py[i], px[j], py[j], th);
+    }
+}
+
+typedef struct {
+    int label_step, major_step, minor_step;   /* unit multiples */
+    float px_per_unit;
+    int allow_negative;
+} tape_scale;
+
+static void speed_scale_for(int unit, tape_scale *s) {
+    switch (unit) {
+    case SPEED_UNIT_MS:  *s = (tape_scale){ 5, 5, 1, 8.0f, 0 }; break;
+    case SPEED_UNIT_FTS: *s = (tape_scale){ 10, 5, 1, 6.0f, 0 }; break;
+    case SPEED_UNIT_MPH: *s = (tape_scale){ 20, 10, 5, 4.5f, 0 }; break;
+    case SPEED_UNIT_KMH:
+    default:             *s = (tape_scale){ 20, 10, 5, 4.0f, 0 }; break;
+    }
+}
+
+static void alt_scale_for(int unit, tape_scale *s) {
+    if (unit == ALT_UNIT_FT) *s = (tape_scale){ 100, 50, 10, 0.9f, 1 };
+    else *s = (tape_scale){ 10, 5, 1, 5.0f, 1 };
+}
+
+static const char *speed_unit_text(int unit) {
+    switch (unit) {
+    case SPEED_UNIT_KMH: return "KM/H";
+    case SPEED_UNIT_MPH: return "MPH";
+    case SPEED_UNIT_MS:  return "M/S";
+    case SPEED_UNIT_FTS: return "FT/S";
+    default: return "";
+    }
+}
+
+static const char *alt_unit_text(int unit) {
+    if (unit == ALT_UNIT_M) return "M";
+    if (unit == ALT_UNIT_FT) return "FT";
+    return "";
+}
+
+static void format_alt_value(char *buf, size_t n, int32_t d100, int dec) {
+    int neg = d100 < 0;
+    uint32_t a = neg ? (uint32_t)(-d100) : (uint32_t)d100;
+    int ip = (int)(a / 100u), fp = (int)(a % 100u);
+    if (dec <= 0) {
+        int r = ip + (fp >= 50);
+        snprintf(buf, n, "%s%d", (neg && r) ? "-" : "", r);
+    } else if (dec == 1) {
+        int t = ip * 10 + (fp + 5) / 10;
+        snprintf(buf, n, "%s%d.%d", (neg && t) ? "-" : "", t / 10, t % 10);
+    } else {
+        snprintf(buf, n, "%s%d.%02d", (neg && a) ? "-" : "", ip, fp);
+    }
+}
+
+/* The fixed pentagonal pointer on the right of a vertical tape, pointing left at the scale. */
+static void vpointer(canvas *c, float tip_x, float shoulder_x, float far_x, float cy,
+                     const char *value, const char *unit, float lh) {
+    const float bh = 31.f;
+    float vx[5] = { tip_x, shoulder_x, far_x, far_x, shoulder_x };
+    float vy[5] = { cy, cy - bh, cy - bh, cy + bh, cy + bh };
+    ink fill = HUD;
+    fill.a = HUD.a * 0.30f;
+    fill_poly(c, vx, vy, 5, &fill);
+    poly_outline(c, vx, vy, 5, 2.7f);
+    float bx = (shoulder_x + far_x) * 0.5f, maxw = (far_x - shoulder_x) - 10.f;
+    float vy_text = (unit && unit[0]) ? cy - 7.f : cy;
+    text_center_fit(c, bx, vy_text, value, lh, maxw);
+    if (unit && unit[0]) text_center_fit(c, bx, cy + 19.f, unit, lh * 0.56f, maxw);
+}
+
+static void vertical_tape(canvas *c, float digits_cx, float line_x, float far_x,
+                          int valid, float value, const tape_scale *sc,
+                          const char *value_text, const char *unit, float lh) {
+    const float cy = (float)CARD_H * 0.5f, half = 238.f;
+    const float top = cy - half, bottom = cy + half;
+    const float tip_x = line_x + 2.f, shoulder_x = line_x + 16.f;
+    stroke(c, line_x, top, line_x, bottom, 2.5f);
+    if (valid) {
+        const float ppu = sc->px_per_unit;
+        const float gh = lh * 0.76f;
+        long i0 = (long)floorf((value - half / ppu) / (float)sc->minor_step);
+        long i1 = (long)ceilf((value + half / ppu) / (float)sc->minor_step);
+        for (long i = i0; i <= i1; i++) {
+            long t = i * (long)sc->minor_step;
+            if (!sc->allow_negative && t < 0) continue;
+            float y = cy - ((float)t - value) * ppu;
+            if (y < top - 0.5f || y > bottom + 0.5f) continue;
+            int is_label = (t % sc->label_step == 0);
+            int is_major = (t % sc->major_step == 0);
+            float len = is_label ? 16.f : is_major ? 11.f : 6.f;
+            stroke(c, line_x - len, y, line_x, y, is_label ? 2.5f : 2.1f);
+            if (!is_label) continue;
+            if (y < top + gh * 0.45f || y > bottom - gh * 0.45f) continue;
+            char txt[24];
+            snprintf(txt, sizeof txt, "%ld", t);
+            text_center(c, digits_cx, y, txt, gh);
+        }
+    } else {
+        for (int i = -8; i <= 8; i++) {
+            if (!i) continue;
+            float y = cy + (float)i * 28.f;
+            int major = (i % 4 == 0);
+            stroke(c, line_x - (major ? 16.f : 8.f), y, line_x, y, major ? 2.5f : 2.1f);
+        }
+    }
+    vpointer(c, tip_x, shoulder_x, far_x, cy, value_text, unit, lh);
+}
+
+/* Fixed pentagon below the heading scale, tip pointing up at the current heading. */
+static void hpointer(canvas *c, float cx, float line_y, const char *value, const char *unit, float lh) {
+    float tip_y = line_y + 2.f, body_top = line_y + 18.f, body_bottom = line_y + 74.f;
+    const float hw = 54.f;
+    float vx[5] = { cx, cx + hw, cx + hw, cx - hw, cx - hw };
+    float vy[5] = { tip_y, body_top, body_bottom, body_bottom, body_top };
+    ink fill = HUD;
+    fill.a = HUD.a * 0.30f;
+    fill_poly(c, vx, vy, 5, &fill);
+    poly_outline(c, vx, vy, 5, 2.7f);
+    float maxw = hw * 2.f - 16.f;
+    text_center_fit(c, cx, body_top + 17.f, value, lh, maxw);
+    if (unit && unit[0]) text_center_fit(c, cx, body_top + 43.f, unit, lh * 0.56f, maxw);
+}
+
+static void heading_tape(canvas *c, int valid, int hdg, const char *value, float lh) {
+    const float cx = (float)CARD_W * 0.5f, line_y = 86.f, half_w = 260.f;
+    const float ppd = 5.0f, gh = lh * 0.70f;
+    stroke(c, cx - half_w, line_y, cx + half_w, line_y, 2.5f);
+    if (valid) {
+        float span = half_w / ppd;
+        int base = (int)floorf(((float)hdg - span) / 5.f) * 5;
+        int end = (int)ceilf(((float)hdg + span) / 5.f) * 5;
+        for (int t = base; t <= end; t += 5) {
+            float dx = ((float)t - (float)hdg) * ppd;
+            if (dx < -half_w - 0.5f || dx > half_w + 0.5f) continue;
+            float x = cx + dx;
+            int wrap = ((t % 360) + 360) % 360;
+            int major = (wrap % 10 == 0);
+            float len = major ? 16.f : 9.f;
+            stroke(c, x, line_y, x, line_y - len, major ? 2.5f : 2.1f);
+            if (!major) continue;
+            if (x < cx - half_w + gh * 0.2f || x > cx + half_w - gh * 0.2f) continue;
+            char txt[8];
+            snprintf(txt, sizeof txt, "%03d", wrap);
+            text_center(c, x, line_y - 40.f, txt, gh);
+        }
+    } else {
+        for (int i = -5; i <= 5; i++) {
+            if (!i) continue;
+            float x = cx + (float)i * 42.f;
+            int major = (i % 2 == 0);
+            stroke(c, x, line_y, x, line_y - (major ? 16.f : 9.f), major ? 2.5f : 2.1f);
+        }
+    }
+    hpointer(c, cx, line_y, value, "HDG", lh);
+}
+
 /* HUD style: thin white lines, rungs that reach towards the edges with a small tick at their
  * inner end pointing at the horizon, small numbers just outside the outer ends, and the fixed
  * waterline symbol (a circle on a line, with a tick above it) in the middle. */
@@ -711,10 +946,36 @@ static void render(uint32_t *px, float pitch, float roll, int proj_idx, int angl
     for (int i = 1; i < 7; i++)
         stroke(&c, pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1], th);
 
-    /* battery on the left, throttle on the right */
+    /* F-16 style scrolling tapes: airspeed left, altitude right, heading across the top.
+     * Values come straight from the flight controller's OSD canvas; a tape without a readout
+     * shows its fixed pointer with dashes rather than stale numbers. */
+    char tape_text[32];
+    tape_scale sc;
+    int spd_ok = __atomic_load_n(&g_speed_valid, __ATOMIC_RELAXED);
+    int spd = __atomic_load_n(&g_speed_val, __ATOMIC_RELAXED);
+    int spd_unit = __atomic_load_n(&g_speed_unit, __ATOMIC_RELAXED);
+    speed_scale_for(spd_unit, &sc);
+    if (spd_ok) snprintf(tape_text, sizeof tape_text, "%d", spd);
+    vertical_tape(&c, 58.f, 104.f, 206.f, spd_ok, (float)spd, &sc,
+                  spd_ok ? tape_text : "---", spd_ok ? speed_unit_text(spd_unit) : "", lh);
+
+    int alt_ok = __atomic_load_n(&g_alt_valid, __ATOMIC_RELAXED);
+    int32_t alt_d100 = __atomic_load_n(&g_alt_d100, __ATOMIC_RELAXED);
+    int alt_dec = __atomic_load_n(&g_alt_dec, __ATOMIC_RELAXED);
+    int alt_unit = __atomic_load_n(&g_alt_unit, __ATOMIC_RELAXED);
+    alt_scale_for(alt_unit, &sc);
+    if (alt_ok) format_alt_value(tape_text, sizeof tape_text, alt_d100, alt_dec);
+    vertical_tape(&c, 784.f, 838.f, 942.f, alt_ok, (float)alt_d100 / 100.f, &sc,
+                  alt_ok ? tape_text : "---", alt_ok ? alt_unit_text(alt_unit) : "", lh);
+
+    int hdg_ok = __atomic_load_n(&g_hdg_valid, __ATOMIC_RELAXED);
+    int hdg = __atomic_load_n(&g_hdg_val, __ATOMIC_RELAXED);
+    if (hdg_ok) snprintf(tape_text, sizeof tape_text, "%03d", hdg);
+    heading_tape(&c, hdg_ok, hdg, hdg_ok ? tape_text : "---", lh);
+
+    /* battery and throttle bars in the bottom corners, clear of the tape bands */
     if (gauges) {
-        /* The side bars keep their height but are centred vertically on the full-height card. */
-        const float gx = 58.f, gy0 = (float)CARD_H * 0.5f - 140.f, gy1 = (float)CARD_H * 0.5f + 140.f;
+        const float gx = 54.f, gy0 = (float)CARD_H - 168.f, gy1 = (float)CARD_H - 36.f;
         gauge(&c, gx, gy0, gy1, batt, 0);
         gauge(&c, (float)CARD_W - gx, gy0, gy1, thr, 1);
     }
@@ -844,8 +1105,20 @@ typedef struct __attribute__((packed)) {
 #define OSD_COLS 64
 #define OSD_CMD_WRITE 3                /* [3][row][col][attribute][text...] */
 #define OSD_CMD_CLEAR 2
-#define OSD_PITCH_LABEL 0x15           /* the glyph the FC puts before the pitch value */
-#define OSD_ROLL_LABEL 0x14            /* ... and before the roll value */
+#define OSD_PITCH_LABEL 0x15           /* SYM_PITCH (Betaflight osd_symbols.h) */
+#define OSD_ROLL_LABEL 0x14            /* SYM_ROLL */
+#define OSD_SPEED_LABEL 0x70           /* SYM_SPEED, before the GPS speed number */
+#define OSD_ALTITUDE_LABEL 0x7F        /* SYM_ALTITUDE, before the altitude number */
+#define OSD_HEADING_ARROW_MIN 0x60     /* SYM_ARROW_SOUTH .. SYM_ARROW_16 precede the 3-digit heading */
+#define OSD_HEADING_ARROW_MAX 0x6F
+#define OSD_UNIT_M 0x0C                /* SYM_M */
+#define OSD_UNIT_FT 0x0F               /* SYM_FT */
+#define OSD_UNIT_KM 0x7D               /* SYM_KM (older speed unit glyphs) */
+#define OSD_UNIT_MILES 0x7E            /* SYM_MILES */
+#define OSD_UNIT_FTPS 0x99             /* SYM_FTPS */
+#define OSD_UNIT_MPH 0x9D              /* SYM_MPH */
+#define OSD_UNIT_KPH 0x9E              /* SYM_KPH */
+#define OSD_UNIT_MPS 0x9F              /* SYM_MPS */
 #define DP_SYM "DisplayPortProcess"
 typedef int (*dp_fn)(void *, duss_ev *, void *);
 
@@ -860,6 +1133,7 @@ static struct {
 } g_att;
 static int g_batt_pct;                 /* pack voltage -> 2.5..4.2 V -> 0..100 % */
 static int g_thr_pct = -1;             /* the FC's throttle readout, -1 until it is seen */
+static uint64_t g_speed_missing_us, g_alt_missing_us, g_hdg_missing_us;
 static void *g_rc;                     /* DeviceRCgChannelValue (the sticks) */
 #define BATT_EMPTY 2.5f
 #define BATT_FULL 4.2f
@@ -890,10 +1164,62 @@ static int osd_number(int row, int col, float *out) {
     return 1;
 }
 
-/* g_osd_mu held: pull the two values out of the canvas we just updated. */
+/* g_osd_mu held: read a signed decimal starting at or after column start. Returns 1 when at
+ * least one digit was read, advances *end_col past the digits and reports decimal places. */
+static int osd_scan_number(int row, int start, int *end_col, float *out, int *decimals) {
+    int col = start, n = 0, digits = 0, frac = 0;
+    char b[24];
+    while (col < OSD_COLS && g_osd[row][col] == ' ') col++;
+    if (col < OSD_COLS && (g_osd[row][col] == '-' || g_osd[row][col] == '+')) {
+        b[n++] = (char)g_osd[row][col++];
+    }
+    while (col < OSD_COLS && g_osd[row][col] >= '0' && g_osd[row][col] <= '9') {
+        if (n < (int)sizeof b - 1) b[n++] = (char)g_osd[row][col];
+        digits++;
+        col++;
+    }
+    if (digits && col + 1 < OSD_COLS && g_osd[row][col] == '.' &&
+        g_osd[row][col + 1] >= '0' && g_osd[row][col + 1] <= '9') {
+        if (n < (int)sizeof b - 1) b[n++] = '.';
+        col++;
+        while (col < OSD_COLS && g_osd[row][col] >= '0' && g_osd[row][col] <= '9') {
+            if (n < (int)sizeof b - 1) b[n++] = (char)g_osd[row][col];
+            frac++;
+            col++;
+        }
+    }
+    if (!digits) return 0;
+    b[n] = 0;
+    *out = strtof(b, NULL);
+    *decimals = frac;
+    *end_col = col;
+    return 1;
+}
+
+static int speed_unit_from_symbol(uint8_t sym) {
+    switch (sym) {
+    case OSD_UNIT_KPH: case OSD_UNIT_KM: return SPEED_UNIT_KMH;
+    case OSD_UNIT_MPH: case OSD_UNIT_MILES: return SPEED_UNIT_MPH;
+    case OSD_UNIT_MPS: return SPEED_UNIT_MS;
+    case OSD_UNIT_FTPS: return SPEED_UNIT_FTS;
+    default: return SPEED_UNIT_UNKNOWN;
+    }
+}
+
+static int alt_unit_from_symbol(uint8_t sym) {
+    if (sym == OSD_UNIT_M) return ALT_UNIT_M;
+    if (sym == OSD_UNIT_FT) return ALT_UNIT_FT;
+    return ALT_UNIT_UNKNOWN;
+}
+
+/* g_osd_mu held: pull the values out of the canvas we just updated. */
 static void osd_parse(void) {
     int have_pitch = 0, have_roll = 0;
     float p = 0.f, r = 0.f;
+    int have_speed = 0, speed = 0, speed_unit = SPEED_UNIT_UNKNOWN;
+    int have_alt = 0, alt_unit = ALT_UNIT_UNKNOWN, alt_dec = 0;
+    float alt_val = 0.f;
+    int have_hdg = 0, hdg = 0;
     for (int row = 0; row < OSD_ROWS; row++) {
         for (int col = 0; col + 1 < OSD_COLS; col++) {
             uint8_t ch = g_osd[row][col];
@@ -901,9 +1227,44 @@ static void osd_parse(void) {
                 if (osd_number(row, col + 1, &p) && p >= -90.f && p <= 90.f) have_pitch = 1;
             } else if (ch == OSD_ROLL_LABEL && !have_roll) {
                 if (osd_number(row, col + 1, &r) && r >= -180.f && r <= 180.f) have_roll = 1;
+            } else if (ch == OSD_SPEED_LABEL && !have_speed) {
+                /* Betaflight: "%c%3d%c" -> SYM_SPEED, optional leading spaces, digits, unit glyph. */
+                int end = 0, dec = 0;
+                float v = 0.f;
+                if (osd_scan_number(row, col + 1, &end, &v, &dec) && v >= 0.f && v <= 999.f) {
+                    int uc = end;
+                    while (uc < OSD_COLS && g_osd[row][uc] == ' ') uc++;
+                    uint8_t unit = uc < OSD_COLS ? g_osd[row][uc] : 0;
+                    speed = (int)lrintf(v);
+                    speed_unit = speed_unit_from_symbol(unit);
+                    have_speed = 1;
+                }
+            } else if (ch == OSD_ALTITUDE_LABEL && !have_alt) {
+                /* Betaflight osdPrintFloat: SYM_ALTITUDE, optional '-', digits[.dec], unit glyph. */
+                int end = 0, dec = 0;
+                float v = 0.f;
+                if (osd_scan_number(row, col + 1, &end, &v, &dec) && v >= -10000.f && v <= 100000.f) {
+                    if (dec > 2) dec = 2;
+                    int uc = end;
+                    while (uc < OSD_COLS && g_osd[row][uc] == ' ') uc++;
+                    uint8_t unit = uc < OSD_COLS ? g_osd[row][uc] : 0;
+                    alt_val = v;
+                    alt_dec = dec;
+                    alt_unit = alt_unit_from_symbol(unit);
+                    have_alt = 1;
+                }
+            } else if (ch >= OSD_HEADING_ARROW_MIN && ch <= OSD_HEADING_ARROW_MAX && !have_hdg) {
+                /* Betaflight numeric heading: direction arrow (0x60..0x6F) + "%03d". */
+                if (col + 3 < OSD_COLS &&
+                    g_osd[row][col + 1] >= '0' && g_osd[row][col + 1] <= '9' &&
+                    g_osd[row][col + 2] >= '0' && g_osd[row][col + 2] <= '9' &&
+                    g_osd[row][col + 3] >= '0' && g_osd[row][col + 3] <= '9') {
+                    int v = (g_osd[row][col + 1] - '0') * 100 + (g_osd[row][col + 2] - '0') * 10 +
+                            (g_osd[row][col + 3] - '0');
+                    if (v >= 0 && v <= 359) { hdg = v; have_hdg = 1; }
+                }
             }
         }
-        if (have_pitch && have_roll) break;
     }
     /* the pack voltage: the number just before the 'V' unit glyph */
     for (int row = 0; row < OSD_ROWS; row++) {
@@ -945,18 +1306,49 @@ static void osd_parse(void) {
             if (end != t && v >= 0 && v <= 100) g_thr_pct = (int)v;
         }
     }
+    uint64_t now = now_us();
     if (have_pitch && have_roll) {
         /* Betaflight prints pitch positive nose-down; keep the renderer's aircraft-referenced
          * pitch positive nose-up, so a nose-up pitch puts the horizon lower in the picture. */
         g_att.pitch = -p;
         g_att.roll = r;
-        g_att.t_us = now_us();
+        g_att.t_us = now;
         g_att.valid = 1;
         g_att_missing_us = 0;
     } else if (g_att_missing_us) {
-        if (now_us() - g_att_missing_us > 2000000u) g_att.valid = 0;
+        if (now - g_att_missing_us > 2000000u) g_att.valid = 0;
     } else {
-        g_att_missing_us = now_us();   /* the OSD repaints empty the cells for a moment */
+        g_att_missing_us = now;        /* the OSD repaints empty the cells for a moment */
+    }
+    if (have_speed) {
+        __atomic_store_n(&g_speed_val, speed, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_speed_unit, speed_unit, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_speed_valid, 1, __ATOMIC_RELAXED);
+        g_speed_missing_us = 0;
+    } else if (g_speed_missing_us) {
+        if (now - g_speed_missing_us > 2000000u) __atomic_store_n(&g_speed_valid, 0, __ATOMIC_RELAXED);
+    } else {
+        g_speed_missing_us = now;
+    }
+    if (have_alt) {
+        __atomic_store_n(&g_alt_d100, (int32_t)lrintf(alt_val * 100.f), __ATOMIC_RELAXED);
+        __atomic_store_n(&g_alt_dec, alt_dec, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_alt_unit, alt_unit, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_alt_valid, 1, __ATOMIC_RELAXED);
+        g_alt_missing_us = 0;
+    } else if (g_alt_missing_us) {
+        if (now - g_alt_missing_us > 2000000u) __atomic_store_n(&g_alt_valid, 0, __ATOMIC_RELAXED);
+    } else {
+        g_alt_missing_us = now;
+    }
+    if (have_hdg) {
+        __atomic_store_n(&g_hdg_val, hdg, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_hdg_valid, 1, __ATOMIC_RELAXED);
+        g_hdg_missing_us = 0;
+    } else if (g_hdg_missing_us) {
+        if (now - g_hdg_missing_us > 2000000u) __atomic_store_n(&g_hdg_valid, 0, __ATOMIC_RELAXED);
+    } else {
+        g_hdg_missing_us = now;
     }
 }
 
@@ -1858,7 +2250,23 @@ static void *worker(void *arg) {
                     last_debug = now;
                     float dp, dr, fp, fr;
                     att_debug_shared(panel_us, t_sample, &fp, &fr, &dp, &dr);
-                    TG_LOG(H, TG_DEBUG, "aircraft attitude: pitch %+.1f roll %+.1f (OSD %+.1f/%+.1f, rate %+.0f/%+.0f deg/s, %u messages, batt %d%% thr %d%%, %lu renders, %lu UI frames, direct %d/%d/%d)",
+                    char spd_txt[24] = "-", alt_txt[24] = "-", hdg_txt[24] = "-";
+                    if (__atomic_load_n(&g_speed_valid, __ATOMIC_RELAXED)) {
+                        int spd_unit = __atomic_load_n(&g_speed_unit, __ATOMIC_RELAXED);
+                        const char *su = speed_unit_text(spd_unit);
+                        snprintf(spd_txt, sizeof spd_txt, "%d%s%s", __atomic_load_n(&g_speed_val, __ATOMIC_RELAXED),
+                                 su[0] ? " " : "", su);
+                    }
+                    if (__atomic_load_n(&g_alt_valid, __ATOMIC_RELAXED)) {
+                        format_alt_value(alt_txt, sizeof alt_txt, __atomic_load_n(&g_alt_d100, __ATOMIC_RELAXED),
+                                         __atomic_load_n(&g_alt_dec, __ATOMIC_RELAXED));
+                        const char *au = alt_unit_text(__atomic_load_n(&g_alt_unit, __ATOMIC_RELAXED));
+                        size_t an = strlen(alt_txt);
+                        if (au[0] && an + 1 + strlen(au) < sizeof alt_txt) snprintf(alt_txt + an, sizeof alt_txt - an, " %s", au);
+                    }
+                    if (__atomic_load_n(&g_hdg_valid, __ATOMIC_RELAXED))
+                        snprintf(hdg_txt, sizeof hdg_txt, "%03d", __atomic_load_n(&g_hdg_val, __ATOMIC_RELAXED));
+                    TG_LOG(H, TG_DEBUG, "aircraft attitude: pitch %+.1f roll %+.1f (OSD %+.1f/%+.1f, rate %+.0f/%+.0f deg/s, %u messages, batt %d%% thr %d%%, %lu renders, %lu UI frames, direct %d/%d/%d, OSD spd %s alt %s hdg %s)",
                            (double)fp, (double)fr, (double)p, (double)r, (double)dp, (double)dr, osd_n,
                            __atomic_load_n(&g_batt_pct, __ATOMIC_RELAXED),
                            __atomic_load_n(&g_thr_pct, __ATOMIC_RELAXED) >= 0
@@ -1866,7 +2274,8 @@ static void *worker(void *arg) {
                            __atomic_load_n(&g_render_count, __ATOMIC_RELAXED), D ? D->frames() : 0ul,
                            __atomic_load_n(&g_dir.pushed, __ATOMIC_RELAXED),
                            __atomic_load_n(&g_dir.popped, __ATOMIC_RELAXED),
-                           __atomic_load_n(&g_dir.dropped, __ATOMIC_RELAXED));
+                           __atomic_load_n(&g_dir.dropped, __ATOMIC_RELAXED),
+                           spd_txt, alt_txt, hdg_txt);
                 }
             } else {
                 have = 0;
