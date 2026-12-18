@@ -27,22 +27,16 @@ mods avoids colliding with the built-in `pitch_ladder` mod).
   built-in seven-segment vector digits. Colour matching with the flight controller's OSD is
   intentionally not coupled to other mods for now.
 
-The picture is a real composited overlay card via `core.display` version 3 and disappears
-while a DJI menu, panel or another app's picture is shown.
+The picture is a real composited overlay card published through the official
+`core.display` overlay-file mechanism (`run/display/overlay` in `tg_popup.h` format while
+holding `flock(LOCK_EX)` on `run/display/overlay.lock`) and disappears while a DJI menu,
+panel or another app's picture is shown.
 
 ## Requirements
 
 - DJI Goggles 3 (`zv902`), firmware `01.00.1600`.
-- tinkerglass SDK `^1.2.0`, `core.display ^1.2.0`, `core.hub ^1.0.0`.
-
-> **Platform note:** The Pitch Ladder uses the version-3 overlay-card API
-> (`overlay_open`, `overlay_draw`, `overlay_close`) introduced in SDK `1.2.0` /
-> `core.display 1.2.0` (in the `evan-zubov/tinkerglass` fork at the time of porting).
-> To remain buildable in standalone CI against older platform headers that do not yet
-> declare those fields, `pitch_ladder.c` reads them through the layout-compatible
-> `pitch_ladder_display_api` view of the same display service pointer; `mod.json`
-> still requires `core.display ^1.2.0`, so the mod only loads on a platform with the
-> overlay-card API.
+- tinkerglass SDK `^1.1.0`, `core.display ^1.1.0`, `core.hub ^1.0.0` — official
+  `tinkerglass-org/tinkerglass` platform, no platform fork changes needed.
 
 ## Settings
 

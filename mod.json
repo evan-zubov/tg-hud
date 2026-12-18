@@ -2,7 +2,7 @@
   "$schema": "https://tinkerglass.org/contract/mod.schema.json",
   "schema": 3,
   "platforms": { "zv902": "1.0.1600" },
-  "sdk": "^1.2.0",
+  "sdk": "^1.1.0",
   "id": "evan_zubov_hud",
   "name": "Pitch Ladder",
   "version": "1.16.1",
@@ -22,7 +22,7 @@
     "Scales the ladder with the selected camera's vertical FOV",
     "Reads the aircraft's pitch and roll from the flight controller's OSD"
   ],
-  "requires": { "core.display": "^1.2.0", "core.hub": "^1.0.0" },
+  "requires": { "core.display": "^1.1.0", "core.hub": "^1.0.0" },
   "links": {
     "source": "https://github.com/evan-zubov/tg-hud",
     "homepage": "https://github.com/evan-zubov/tg-hud",

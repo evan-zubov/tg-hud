@@ -15,26 +15,32 @@
  * moves the horizon up or down, roll turns it the other way, so it is level with the world. Yaw is
  * ignored.
  *
- * The ladder is rendered in a worker thread into a premultiplied BGRA frame and copied into a
- * core.display overlay card (display service version 3) from the UI thread; core.display hides
- * the card while DJI's menus, panels or an app's own picture take the screen. The card is the
- * picture only: the buttons stay DJI's.
+ * The ladder is rendered in a worker thread into a premultiplied BGRA frame and published
+ * through core.display's overlay-card file (run/display/overlay, tg_popup.h), kept visible by
+ * holding flock(LOCK_EX) on run/display/overlay.lock; core.display hides the card while DJI's
+ * menus, panels or an app's own picture take the screen. The card is the picture only: the
+ * buttons stay DJI's.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "tg.h"
 #include "tg_hub.h"
+#include "tg_popup.h"
 #include "tg_status.h"
 #include "tg_evan_zubov_hud_contract.h"
 
@@ -52,25 +58,6 @@ TG_MOD("evan_zubov_hud");
 
 static const tg_host *H;
 static const tg_display_api *D;
-
-/* core.display 1.2.0 / SDK 1.2.0 extends tg_display_api with the overlay-card calls.
- * Keep this standalone mod compilable against older platform headers that do not
- * declare them yet (the manifest still requires core.display ^1.2.0 at runtime):
- * the first four service pointers are unchanged, so the same service pointer can
- * be viewed through this layout. */
-typedef struct {
-    unsigned long (*frames)(void);
-    int (*gui_plane)(void);
-    int (*gui_hidden)(void);
-    int (*ui_post)(void (*fn)(void *arg), void *arg);
-    struct tg_overlay *(*overlay_open)(int x, int y, int w, int h);
-    int (*overlay_draw)(struct tg_overlay *card, const void *pixels, int pitch);
-    void (*overlay_close)(struct tg_overlay *card);
-} pitch_ladder_display_api;
-
-static inline const pitch_ladder_display_api *display_overlay_api(void) {
-    return (const pitch_ladder_display_api *)D;
-}
 
 static char g_status_path[512];
 
@@ -115,7 +102,7 @@ static const struct {
     [LADDER_BUSY] = { "amber", "Head busy", "DJI is using the head tracker" },
     [LADDER_ACTIVE_AIRCRAFT] = { "green", "On", "Aircraft attitude" },
     [LADDER_ACTIVE_HEAD] = { "green", "On", "Head-referenced horizon" },
-    [LADDER_NO_DISPLAY] = { "amber", "No overlay", "core.display 1.2.0 is not loaded" },
+    [LADDER_NO_DISPLAY] = { "amber", "No overlay", "core.display is not loaded" },
 };
 static pthread_mutex_t g_status_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_status_now = -1;
@@ -620,40 +607,93 @@ static void render(uint32_t *px, float pitch, float roll, int cam, int angle, in
     }
 }
 
-/* ---- the overlay card: the UI thread's half --------------------------------- */
+/* ---- the overlay card (core.display's overlay file) ------------------------ */
 
-/* Two frames: the UI may still copy the older one while the worker renders the next. */
-typedef struct {
-    volatile int busy;
-    uint32_t *px;
-} job;
-
-static job g_job[2];
-static uint32_t *g_buf[2];
+/* core.display watches run/display/overlay (a tg_popup_hdr followed by CARD_W*CARD_H
+ * premultiplied BGRA pixels) and shows it while this process holds flock(LOCK_EX) on
+ * run/display/overlay.lock. A new placement is a new file renamed over the old one. */
 static struct {
-    struct tg_overlay *card;      /* UI thread only */
-} g_ovs;
+    int lock_fd;
+    int fd;
+    tg_popup_hdr *map;
+    size_t len;
+    char path[256];
+    char lock_path[256];
+    char tmp_path[256];
+} g_ov = { .lock_fd = -1, .fd = -1 };
 
-static void apply_frame(void *arg) {
-    job *j = arg;
-    if (!g_ovs.card)
-        g_ovs.card = display_overlay_api()->overlay_open(CARD_X, CARD_Y, CARD_W, CARD_H);
-    if (g_ovs.card) display_overlay_api()->overlay_draw(g_ovs.card, j->px, CARD_W * 4);
-    __atomic_store_n(&j->busy, 0, __ATOMIC_RELEASE);
+static uint32_t *g_frame;
+
+static void overlay_init_paths(void) {
+    if (g_ov.path[0]) return;
+    snprintf(g_ov.path, sizeof g_ov.path, "%s/%s", TG_PATH_RUN, TG_FILE_OVERLAY);
+    snprintf(g_ov.lock_path, sizeof g_ov.lock_path, "%s/%s", TG_PATH_RUN, TG_FILE_OVERLAY_LOCK);
+    snprintf(g_ov.tmp_path, sizeof g_ov.tmp_path, "%s.%d.tmp", g_ov.path, (int)getpid());
 }
 
-static void apply_close(void *arg) {
-    (void)arg;
-    if (g_ovs.card) {
-        display_overlay_api()->overlay_close(g_ovs.card);
-        g_ovs.card = NULL;
+static int overlay_begin(void) {
+    overlay_init_paths();
+    if (g_ov.map) return 0;
+    int lock_fd = open(g_ov.lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (lock_fd < 0) return -1;
+    if (flock(lock_fd, LOCK_EX | LOCK_NB) < 0) {
+        close(lock_fd);
+        return -1;
     }
+    unlink(g_ov.tmp_path);
+    int fd = open(g_ov.tmp_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    size_t len = sizeof(tg_popup_hdr) + (size_t)CARD_W * (size_t)CARD_H * 4u;
+    if (fd < 0 || ftruncate(fd, (off_t)len) < 0) {
+        if (fd >= 0) close(fd);
+        unlink(g_ov.tmp_path);
+        close(lock_fd);
+        return -1;
+    }
+    tg_popup_hdr *map = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) {
+        close(fd);
+        unlink(g_ov.tmp_path);
+        close(lock_fd);
+        return -1;
+    }
+    memset(map, 0, sizeof *map);
+    map->magic = TG_POPUP_MAGIC;
+    map->x = CARD_X;
+    map->y = CARD_Y;
+    map->w = CARD_W;
+    map->h = CARD_H;
+    if (rename(g_ov.tmp_path, g_ov.path) < 0) {
+        munmap(map, len);
+        close(fd);
+        unlink(g_ov.tmp_path);
+        close(lock_fd);
+        return -1;
+    }
+    g_ov.lock_fd = lock_fd;
+    g_ov.fd = fd;
+    g_ov.map = map;
+    g_ov.len = len;
+    return 0;
 }
 
-static job *free_job(void) {
-    for (int i = 0; i < 2; i++)
-        if (!__atomic_load_n(&g_job[i].busy, __ATOMIC_ACQUIRE)) return &g_job[i];
-    return NULL;
+static void overlay_write(const uint32_t *px) {
+    if (g_ov.map) tg_popup_write_card(g_ov.map, px, CARD_W, 1);
+}
+
+static void overlay_end(void) {
+    if (g_ov.map) {
+        munmap(g_ov.map, g_ov.len);
+        g_ov.map = NULL;
+    }
+    if (g_ov.fd >= 0) {
+        close(g_ov.fd);
+        g_ov.fd = -1;
+    }
+    if (g_ov.path[0]) unlink(g_ov.path);
+    if (g_ov.lock_fd >= 0) {
+        close(g_ov.lock_fd);
+        g_ov.lock_fd = -1;
+    }
 }
 
 static uint64_t now_us(void) {
@@ -866,11 +906,11 @@ static int aircraft_latest(float *pitch, float *roll, uint64_t *t_us, uint64_t *
 
 static void *worker(void *arg) {
     (void)arg;
-    int fd = -1, last_open = TG_HUB_OK, last_event = TG_HUB_OK, logged_full = 0;
+    int fd = -1, last_open = TG_HUB_OK, last_event = TG_HUB_OK, logged_overlay = 0;
     long long next_try = 0, next_frame = 0;
     uint64_t last_sample = 0;
     float pitch = 0.f, roll = 0.f;
-    int have = 0, card_live = 0, seen_push = 0;
+    int have = 0, seen_push = 0;
     uint64_t last_debug = 0, lost_since = 0;
 
     status_set(LADDER_WAITING);
@@ -1012,35 +1052,35 @@ static void *worker(void *arg) {
 
         if (have && now_us() - last_sample <= STALE_US) {
             lost_since = 0;
-            job *j = free_job();
-            if (j) {
+            if (!g_ov.map) {
+                if (overlay_begin() == 0) {
+                    logged_overlay = 0;
+                    TG_LOG(H, TG_INFO, "overlay card %dx%d at %d,%d", CARD_W, CARD_H, CARD_X, CARD_Y);
+                } else if (!logged_overlay++) {
+                    TG_LOG(H, TG_WARN, "overlay is busy or unavailable; retrying");
+                }
+            }
+            if (g_ov.map) {
                 int angle = src == SRC_AIRCRAFT ? __atomic_load_n(&g_angle, __ATOMIC_RELAXED) : 0;
-                render(j->px, pitch, roll, __atomic_load_n(&g_cam, __ATOMIC_RELAXED), angle,
+                render(g_frame, pitch, roll, __atomic_load_n(&g_cam, __ATOMIC_RELAXED), angle,
                        __atomic_load_n(&g_span, __ATOMIC_RELAXED),
                        __atomic_load_n(&g_width, __ATOMIC_RELAXED), __atomic_load_n(&g_opacity, __ATOMIC_RELAXED),
                        __atomic_load_n(&g_labels, __ATOMIC_RELAXED),
                        __atomic_load_n(&g_gauges, __ATOMIC_RELAXED), __atomic_load_n(&g_batt_pct, __ATOMIC_RELAXED),
                        __atomic_load_n(&g_thr_pct, __ATOMIC_RELAXED) >= 0
                            ? __atomic_load_n(&g_thr_pct, __ATOMIC_RELAXED) : rc_throttle());
-                __atomic_store_n(&j->busy, 1, __ATOMIC_RELEASE);
-                if (D->ui_post(apply_frame, j) < 0) {
-                    __atomic_store_n(&j->busy, 0, __ATOMIC_RELEASE);
-                    if (!logged_full++) TG_LOG(H, TG_WARN, "the UI's queue is full; keeping the last frame");
-                } else {
-                    card_live = 1;
-                }
+                overlay_write(g_frame);
             }
-        } else if (card_live) {
+        } else if (g_ov.map) {
             /* no attitude for a moment (e.g. an OSD repaint): keep the last frame, hide only
              * when it is really gone, so a brief gap does not blink the ladder */
             uint64_t tnow = now_us();
             if (!lost_since) lost_since = tnow;
-            if (tnow - lost_since > 300000u && D->ui_post(apply_close, NULL) >= 0) card_live = 0;
+            if (tnow - lost_since > 300000u) overlay_end();
         }
     }
 
-    /* The card is the UI thread's: remove it there, after every draw that used it. */
-    for (int i = 0; i < 100 && D->ui_post(apply_close, NULL) < 0; i++) sleep_ms(20);
+    overlay_end();
     if (fd >= 0) tg_hub_close(fd);
     status_set(LADDER_OFF);
     return NULL;
@@ -1104,21 +1144,12 @@ static const char *source_name(int source) {
 /* g_mu held */
 static int start_worker(void) {
     if (!D) return -1;
-    if (!g_buf[0]) {
+    if (!g_frame) {
         const size_t bytes = (size_t)CARD_W * (size_t)CARD_H * 4u;
-        for (int i = 0; i < 2; i++) {
-            g_buf[i] = malloc(bytes);
-            if (!g_buf[i]) {
-                for (int k = 0; k < 2; k++) {
-                    free(g_buf[k]);
-                    g_buf[k] = NULL;
-                    g_job[k].px = NULL;
-                }
-                TG_LOG(H, TG_ERROR, "no memory for a %dx%d picture", CARD_W, CARD_H);
-                return -1;
-            }
-            g_job[i].px = g_buf[i];
-            __atomic_store_n(&g_job[i].busy, 0, __ATOMIC_RELEASE);
+        g_frame = malloc(bytes);
+        if (!g_frame) {
+            TG_LOG(H, TG_ERROR, "no memory for a %dx%d picture", CARD_W, CARD_H);
+            return -1;
         }
     }
     __atomic_store_n(&g_stop, 0, __ATOMIC_RELEASE);
@@ -1163,7 +1194,7 @@ __attribute__((visibility("default"))) int tg_mod_init(const tg_host *host) {
     D = H->service_get(TG_SERVICE_DISPLAY, TG_DISPLAY_VERSION);
     if (D) D->ui_post(font_load, NULL);
     if (!D) {
-        TG_LOG(H, TG_WARN, "no display service version %d (core.display 1.2.0); nothing can be drawn", TG_DISPLAY_VERSION);
+        TG_LOG(H, TG_WARN, "no display service version %d (core.display 1.1.0); nothing can be drawn", TG_DISPLAY_VERSION);
         status_set(LADDER_NO_DISPLAY);
         return 0;
     }
