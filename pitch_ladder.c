@@ -82,6 +82,7 @@ static int g_hide_sources = 1;          /* hide duplicated FC OSD sources from D
 /* OSD tape readouts, written by the OSD interposer (under g_osd_mu) and read by the renderer. */
 enum { SPEED_UNIT_KMH = 0, SPEED_UNIT_MPH, SPEED_UNIT_MS, SPEED_UNIT_FTS, SPEED_UNIT_UNKNOWN };
 enum { ALT_UNIT_M = 0, ALT_UNIT_FT, ALT_UNIT_UNKNOWN };
+static volatile int g_mod_ready;        /* tg_mod_init ran in this process */
 static volatile int g_speed_valid, g_speed_val, g_speed_unit = SPEED_UNIT_UNKNOWN;
 static volatile int g_alt_valid, g_alt_d100, g_alt_dec, g_alt_unit = ALT_UNIT_UNKNOWN;
 static volatile int g_hdg_valid, g_hdg_val;
@@ -1695,13 +1696,15 @@ int tg_dp_process(void *client, duss_ev *ev, void *user) __asm__(DP_SYM);
 
 __attribute__((visibility("default")))
 int tg_dp_process(void *client, duss_ev *ev, void *user) {
-    osd_feed(ev);
+    const int ready = __atomic_load_n(&g_mod_ready, __ATOMIC_ACQUIRE);
+    if (ready) osd_feed(ev);
     dp_fn real = __atomic_load_n(&g_real_dp, __ATOMIC_RELAXED);
     if (!real) {
         real = (dp_fn)dlsym(RTLD_NEXT, DP_SYM);
         __atomic_store_n(&g_real_dp, real, __ATOMIC_RELAXED);
     }
     if (!real) return 0;
+    if (!ready) return real(client, ev, user);
     uint8_t fwd_buf[sizeof(duss_ev) + OSD_FWD_MAX] __attribute__((aligned(8)));
     duss_ev *fwd = osd_filter_event(ev, fwd_buf, sizeof fwd_buf);
     return real(client, fwd ? fwd : ev, user);
@@ -2293,17 +2296,53 @@ static int wait_prop(const char *name, const char *want, int tries) {
     return prop_is(name, want) ? 0 : -1;
 }
 
-/* Stop dji_arhome so GFX1 is free. Mirrors PC Display's rules: remember whether this attempt
- * stopped the service, so a failed setup restores it; after the plane is acquired we claim it
- * with a marker file so a later session (after a crash of dji_glasses) still restores it. */
+/* The marker says "this session stopped dji_arhome for GFX1 and must restore it". Write it
+ * atomically before touching the service, so a crash at any point leaves that intent on disk. */
+static int arhome_marker_write(void) {
+    arhome_marker_path();
+    if (!g_arhome_marker[0]) return -1;
+    char tmp[420];
+    snprintf(tmp, sizeof tmp, "%s.tmp", g_arhome_marker);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        if (H) TG_LOG(H, TG_WARN, "direct plane: cannot write %s: %s", tmp, strerror(errno));
+        return -1;
+    }
+    static const char note[] = "owned\n";
+    ssize_t wr = write(fd, note, sizeof note - 1);
+    int ok = wr == (ssize_t)(sizeof note - 1) && fsync(fd) == 0;
+    if (close(fd) != 0) ok = 0;
+    if (!ok || rename(tmp, g_arhome_marker) != 0) {
+        if (H) TG_LOG(H, TG_WARN, "direct plane: cannot write %s: %s", g_arhome_marker, strerror(errno));
+        unlink(tmp);
+        return -1;
+    }
+    char parent[420];
+    snprintf(parent, sizeof parent, "%s", g_arhome_marker);
+    char *slash = strrchr(parent, '/');
+    if (slash) {
+        *slash = 0;
+        int dfd = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dfd >= 0) { fsync(dfd); close(dfd); }
+    }
+    return 0;
+}
+
+/* Stop dji_arhome so GFX1 is free. Mirrors PC Display's rules: leave it untouched if it was
+ * already stopped; when we stop it, record the intent first so a later session can restore it. */
 static volatile int g_arhome_stopped_by_us;
 static int arhome_take(void) {
     arhome_marker_path();
     if (prop_is("init.svc.dji_arhome", "stopped") && prop_is("dji.arhome_service", "0")) return 0;
     if (!prop_is("dji.arhome_service", "1") || !prop_is("init.svc.dji_arhome", "running")) return -1;
-    if (__system_property_set("dji.arhome_service", "0") != 0) return -1;
+    if (arhome_marker_write() != 0) return -1;
+    if (__system_property_set("dji.arhome_service", "0") != 0) {
+        unlink(g_arhome_marker);
+        return -1;
+    }
     if (wait_prop("init.svc.dji_arhome", "stopped", 50) != 0) {
         __system_property_set("dji.arhome_service", "1");
+        unlink(g_arhome_marker);
         return -1;
     }
     __atomic_store_n(&g_arhome_stopped_by_us, 1, __ATOMIC_RELAXED);
@@ -2311,13 +2350,11 @@ static int arhome_take(void) {
 }
 
 static void arhome_claim(void) {
-    if (g_arhome_marker[0]) {
-        int fd = open(g_arhome_marker, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-        if (fd >= 0) close(fd);
-        else TG_LOG(H, TG_WARN, "direct plane: cannot write %s: %s", g_arhome_marker, strerror(errno));
-    }
-    __atomic_store_n(&g_arhome_owned, 1, __ATOMIC_RELAXED);
-    TG_LOG(H, TG_INFO, "direct plane: dji_arhome released GFX1");
+    int stopped = __atomic_load_n(&g_arhome_stopped_by_us, __ATOMIC_RELAXED);
+    int owned = __atomic_load_n(&g_arhome_owned, __ATOMIC_RELAXED);
+    if (stopped) __atomic_store_n(&g_arhome_owned, 1, __ATOMIC_RELAXED);
+    if (stopped || owned) TG_LOG(H, TG_INFO, "direct plane: dji_arhome released GFX1");
+    else TG_LOG(H, TG_INFO, "direct plane: GFX1 free (dji_arhome was already stopped)");
 }
 
 static void arhome_give(void) {
@@ -2327,7 +2364,7 @@ static void arhome_give(void) {
     int ok = __system_property_set("dji.arhome_service", "1") == 0 &&
              wait_prop("init.svc.dji_arhome", "running", 50) == 0;
     if (ok) {
-        if (owned && g_arhome_marker[0]) unlink(g_arhome_marker);
+        if ((owned || stopped) && g_arhome_marker[0]) unlink(g_arhome_marker);
         TG_LOG(H, TG_INFO, "direct plane: dji_arhome restored");
     } else {
         TG_LOG(H, TG_WARN, "direct plane: could not restore dji_arhome");
@@ -3490,6 +3527,7 @@ __attribute__((visibility("default"))) void tg_mod_changed(int what) {
 
 __attribute__((visibility("default"))) int tg_mod_init(const tg_host *host) {
     H = host;
+    __atomic_store_n(&g_mod_ready, 1, __ATOMIC_RELEASE);
     char run[400];
     if (H->path(TG_PATH_KIND_RUN, NULL, run, sizeof run) > 0)
         snprintf(g_status_path, sizeof g_status_path, "%s/" TG_HOME_STATUS, run);

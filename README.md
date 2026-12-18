@@ -108,6 +108,31 @@ display released through the frame-cycle callback, and dropped counts late recyc
 (`OSD spd … alt … hdg …`), with `-` for an element that is missing or shows dashes (for
 example GPS speed before a GPS fix).
 
+## Safety notes
+
+- The mod writes only under `/data/tinkerglass/run/evan_zubov_hud/` (status and the
+  `gfx1.owned` marker, the latter via tmp + fsync + rename) and the `core.display` overlay
+  file under `run/display/` used by the official display API. It never writes `/vendor`,
+  `/system`, `/dev/mem` or stock DJI files and never remounts anything.
+- To free GFX1 it stops `dji_arhome` through the existing `dji.arhome_service` property (the
+  same mechanism PC Display uses). The ownership marker is written atomically before the
+  stop; a failed setup restores the service immediately. An already stopped service is left
+  unchanged. The destructor restores it on normal exit, and the next session restores or
+  re-adopts it from the marker after `tg stop` or a crash.
+- It adds `ion` to `dji_glasses`' own HAL device table inside `duss_hal_initialize` and
+  captures the display/ion handles in `duss_hal_device_open`; it never calls
+  `duss_hal_initialize` itself and uses no raw kernel memory or direct VOP register writes.
+- Interposed symbols are `DisplayPortProcess` (reads the FC OSD canvas; optionally forwards
+  a blanked copy for Hide OSD Sources), the HAL initialize/open wrappers, and the OSD tint
+  hooks `EwLoadResource` / `DuDisplayPortView_onConfigChanged` / `DuDisplayPortView__Done`.
+  Real symbols are resolved lazily. `DisplayPortProcess` bypasses all parsing and filtering
+  in processes where `tg_mod_init` was never called.
+- `Head` attitude mode subscribes to the hub IMU topic through `core.hub` and closes the
+  socket on exit; aircraft mode does not touch the hub.
+- Every direct-plane failure (missing HAL handle, GFX1, `dji_arhome`, font or gate) falls
+  back to the official `core.display` overlay card; `tg stop`/crash falls back to the stock
+  UI through the normal tinkerglass recovery ladder.
+
 ## Requirements
 
 - DJI Goggles 3 (`zv902`), firmware `01.00.1600`.
