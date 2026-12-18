@@ -11,11 +11,11 @@ mods avoids colliding with the built-in `pitch_ladder` mod).
 
 ## What it does
 
-- Draws a HUD-style pitch ladder in HUD green: horizon line, 10° pitch rungs above and
+- Draws a HUD-style pitch ladder in OSD white: horizon line, 10° pitch rungs above and
   below it (dashed below the horizon), claws at the inner ends, degree labels outside, and
   the fixed flight-path/waterline symbol in the middle.
 - Adds vertical side bars for battery (left, from pack voltage 2.5–4.2 V) and throttle stick
-  (right) as percentages, shifting from green to red as the battery empties or the throttle
+  (right) as percentages, shifting from white to red as the battery empties or the throttle
   nears full.
 - Default `Aircraft` attitude reads the flight controller's exact pitch and roll from the
   OSD inside DJI's process (turn on the pitch and roll readouts in the Betaflight/INAV OSD

@@ -135,7 +135,7 @@ typedef struct {
 } ink;
 
 static const ink SHADOW = { 0, 0, 0, 0.42f };
-static const ink HUD = { 0.22f, 1.f, 0.48f, 1.f };   /* HUD green */
+static const ink HUD = { 1.f, 1.f, 1.f, 1.f };   /* OSD white */
 static float g_alpha = 1.f;                            /* the Opacity setting, 0..1 */
 
 /* premultiplied BGRA, source-over */
@@ -457,7 +457,7 @@ static float label_width(const char *text, float gh) {
     return w;
 }
 
-/* The gauge fill keeps the OSD colour through its safe half, then moves smoothly to red: the
+/* The gauge fill keeps the OSD white through its safe half, then moves smoothly to red: the
  * battery as it falls towards empty, the throttle as it climbs towards full. */
 static ink gauge_ink(int pct, int red_high) {
     ink in = HUD;
@@ -506,7 +506,7 @@ static void gauge(canvas *c, float x, float y0, float y1, int pct, int red_high)
     label(c, &id, text, x, y0 - (lh * 0.5f + 8.f), 13.f, lh);
 }
 
-/* HUD style: thin green lines, rungs that reach towards the edges with a small tick at their
+/* HUD style: thin white lines, rungs that reach towards the edges with a small tick at their
  * inner end pointing at the horizon, small numbers just outside the outer ends, and the fixed
  * waterline symbol (a circle on a line, with a tick above it) in the middle. */
 static void render(uint32_t *px, float pitch, float roll, int cam, int angle, int span, int width, int opacity, int labels,
