@@ -60,7 +60,11 @@ the frame counter it falls back to the `frame_ms = 16` timer. The pitch/roll att
 linearly interpolated between source updates (OSD readout or head-IMU samples) and then
 filtered with a One Euro filter (`min_cutoff = 0.6` Hz at rest, `beta = 0.02` Hz per deg/s of
 angular rate, `d_cutoff = 1.0` Hz on the speed estimate) so noise is suppressed at rest while
-fast maneuvers pass with little lag; the ladder position changes smoothly on every frame.
+fast maneuvers pass with little lag. The filter runs on a fixed tick grid at the panel's
+actual refresh rate, read from `/proc/display/timing` (e.g. 59.94 Hz or 100.08 Hz, 60 Hz
+fallback), and the rendered value is advanced to the exact UI frame time; each rendered frame
+therefore shows the correctly timed state even though the card itself is published at the UI
+frame rate.
 
 The picture is a real composited overlay card published through the official
 `core.display` overlay-file mechanism (`run/display/overlay` in `tg_popup.h` format while

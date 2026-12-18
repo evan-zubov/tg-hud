@@ -1069,6 +1069,64 @@ static void attitude_smooth_step(attitude_smooth *s, float pitch, float roll, ui
     s->prev_roll = roll;
 }
 
+/* The goggles' panel refresh from /proc/display/timing (VOP 0, the active line). Returns 0
+ * when the file or the active mode is not available; the caller then keeps 60 Hz. */
+static double panel_refresh_hz(void) {
+    FILE *fp = fopen("/proc/display/timing", "r");
+    if (!fp) return 0.0;
+    char line[512];
+    double hz = 0.0;
+    while (fgets(line, sizeof line, fp)) {
+        if (strncmp(line, "VOP 0:", 6) != 0 || !strstr(line, "active")) continue;
+        const char *p = strchr(line, ':');
+        unsigned long long clk = 0;
+        double fps = 0.0;
+        if (p && sscanf(p + 1, "%llu %lf", &clk, &fps) == 2 && fps > 20.0 && fps < 240.0) hz = fps;
+        break;
+    }
+    fclose(fp);
+    return hz;
+}
+
+/* Advance the One Euro filter on the panel's fixed tick grid, sampling the interpolated source
+ * at every tick. This makes the filter and its velocity estimate run at the panel rate (60 or
+ * 100 Hz) instead of only when the UI publishes a card (~15-20 Hz). `t_us` is the latest time
+ * the caller has data for; ticks are generated at exact multiples of `period_us` from the last
+ * filter time, so the cadence does not drift with loop wakeups. */
+static void attitude_clock(attitude_interp *att, attitude_smooth *sm, uint64_t period_us, uint64_t t_us) {
+    if (!att->valid || period_us < 1000u) return;
+    float p, r;
+    if (!sm->valid) {
+        attitude_sample(att, t_us, &p, &r);
+        attitude_smooth_step(sm, p, r, t_us);
+        return;
+    }
+    if (t_us <= sm->t_us) return;
+    if (t_us - sm->t_us > 500000u) {       /* a long gap: snap instead of sweeping */
+        attitude_sample(att, t_us, &p, &r);
+        attitude_smooth_step(sm, p, r, t_us);
+        return;
+    }
+    while (t_us >= sm->t_us + period_us) {
+        const uint64_t tick = sm->t_us + period_us;
+        attitude_sample(att, tick, &p, &r);
+        attitude_smooth_step(sm, p, r, tick);
+    }
+}
+
+/* The filtered attitude at an arbitrary render time: bring the canonical filter up to the
+ * panel grid, then advance a copy over the remainder of the current tick. */
+static void attitude_at(attitude_interp *att, attitude_smooth *sm, uint64_t period_us, uint64_t t_us,
+                        float *pitch, float *roll) {
+    attitude_clock(att, sm, period_us, t_us);
+    float p, r;
+    attitude_sample(att, t_us, &p, &r);
+    attitude_smooth view = *sm;
+    attitude_smooth_step(&view, p, r, t_us);
+    *pitch = view.pitch;
+    *roll = view.roll;
+}
+
 /* ---- the worker: attitude source and renderer ------------------------------ */
 
 static void *worker(void *arg) {
@@ -1084,7 +1142,9 @@ static void *worker(void *arg) {
     int raw_valid = 0, have = 0, seen_push = 0;
     uint64_t last_debug = 0, lost_since = 0;
     unsigned long last_ui_frames = 0;
-    long long last_due_ms = 0, last_detect_ms = 0;
+    long long last_due_ms = 0, last_detect_ms = 0, last_panel_ms = 0;
+    double panel_hz = 60.0, panel_logged = -1.0;
+    uint64_t panel_us = 16667u;
     int seen_sync = 0;
     unsigned long render_count = 0;
 
@@ -1222,7 +1282,21 @@ static void *worker(void *arg) {
          * with a free-running timer. If the UI goes completely idle (no frame for STALL_MS),
          * write one card anyway so the next redraw picks it up; without core.display's
          * frame counter, fall back to the free-running FRAME_MS timer. */
+        if (have && att.valid) attitude_clock(&att, &sm, panel_us, now_us());
+
         long long t = now_ms();
+        if (t - last_panel_ms >= 2000) {
+            last_panel_ms = t;
+            double hz = panel_refresh_hz();
+            if (hz <= 0.0) hz = 60.0;       /* no timing file: keep the 60 Hz default */
+            if (fabs(hz - panel_logged) > 0.01) {
+                panel_logged = hz;
+                panel_hz = hz;
+                panel_us = (uint64_t)(1000000.0 / panel_hz + 0.5);
+                TG_LOG(H, TG_INFO, "panel clock: %.2f Hz, filter tick %llu us", panel_hz,
+                       (unsigned long long)panel_us);
+            }
+        }
         if (D && t - last_detect_ms >= 500) {
             last_detect_ms = t;
             if (!__atomic_exchange_n(&g_det_queued, 1, __ATOMIC_ACQ_REL)) {
@@ -1256,10 +1330,7 @@ static void *worker(void *arg) {
         uint64_t render_us = now_us();
         if (have && render_us - last_sample <= STALE_US) {
             lost_since = 0;
-            attitude_sample(&att, render_us, &pitch, &roll);
-            attitude_smooth_step(&sm, pitch, roll, render_us);
-            pitch = sm.pitch;
-            roll = sm.roll;
+            attitude_at(&att, &sm, panel_us, render_us, &pitch, &roll);
             if (!g_ov.map) {
                 if (overlay_begin() == 0) {
                     logged_overlay = 0;
