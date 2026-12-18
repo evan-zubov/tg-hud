@@ -832,7 +832,7 @@ static void hpointer(canvas *c, float cx, float line_y, const char *value, const
 
 static void heading_tape(canvas *c, int valid, int hdg, const char *value, float lh) {
     const float cx = (float)CARD_W * 0.5f, line_y = 86.f, half_w = 260.f;
-    const float ppd = 5.0f, gh = lh * 0.70f;
+    const float ppd = 5.0f, gh = lh * 0.80f;
     stroke(c, cx - half_w, line_y, cx + half_w, line_y, 2.5f);
     if (valid) {
         float span = half_w / ppd;
@@ -843,14 +843,19 @@ static void heading_tape(canvas *c, int valid, int hdg, const char *value, float
             if (dx < -half_w - 0.5f || dx > half_w + 0.5f) continue;
             float x = cx + dx;
             int wrap = ((t % 360) + 360) % 360;
-            int major = (wrap % 10 == 0);
+            int major = (wrap % 30 == 0);
             float len = major ? 16.f : 9.f;
             stroke(c, x, line_y, x, line_y + len, major ? 2.5f : 2.1f);
             if (!major) continue;
             if (x < cx - half_w + gh * 0.2f || x > cx + half_w - gh * 0.2f) continue;
             char txt[8];
-            snprintf(txt, sizeof txt, "%03d", wrap);
-            text_center(c, x, line_y + 40.f, txt, gh);
+            const char *label = txt;
+            if (wrap == 0) label = "N";
+            else if (wrap == 90) label = "E";
+            else if (wrap == 180) label = "S";
+            else if (wrap == 270) label = "W";
+            else snprintf(txt, sizeof txt, "%d", wrap);
+            text_center(c, x, line_y + 40.f, label, gh);
         }
     } else {
         for (int i = -5; i <= 5; i++) {

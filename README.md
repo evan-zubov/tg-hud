@@ -19,7 +19,8 @@ mods avoids colliding with the built-in `pitch_ladder` mod).
   pointer with a semi-transparent fill, the current value and a sharp tip pointing at the
   value on the scale. The pointers sit on the outer edge of the display (left for speed,
   right for altitude, above the scale for heading) while the ticks and numbers face inward;
-  the altitude scale is mirrored top-to-bottom. The source values are read from the flight controller's OSD canvas
+  the altitude scale is mirrored top-to-bottom. Heading is labelled every 30 degrees, with
+  N/E/S/W at 0/90/180/270 degrees. The source values are read from the flight controller's OSD canvas
   using the Betaflight symbols (`src/main/drivers/osd_symbols.h`): speed after `SYM_SPEED`
   (`0x70`, unit `SYM_KPH` `0x9E` / `SYM_MPH` `0x9D`, plus the older `0x7D/0x7E/0x9F/0x99`
   unit glyphs), altitude after `SYM_ALTITUDE` (`0x7F`, unit `SYM_M` `0x0C` / `SYM_FT`
