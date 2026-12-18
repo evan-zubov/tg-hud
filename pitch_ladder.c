@@ -43,6 +43,7 @@
 #include "tg_popup.h"
 #include "tg_status.h"
 #include "tg_evan_zubov_hud_contract.h"
+#include "tint_ew.h"
 
 TG_MOD("evan_zubov_hud");
 
@@ -135,7 +136,20 @@ typedef struct {
 } ink;
 
 static const ink SHADOW = { 0, 0, 0, 0.42f };
-static const ink HUD = { 1.f, 1.f, 1.f, 1.f };   /* OSD white */
+static ink HUD = { 1.f, 1.f, 1.f, 1.f };             /* selected OSD colour */
+
+/* The menu selects one tint for both the original flight-controller OSD and our HUD. */
+enum { TINT_GREEN = 0, TINT_ORANGE = 1, TINT_WHITE = 2, TINT_COUNT = 3 };
+static const struct {
+    unsigned char r, g, b;
+    const char *name;
+} TINTS[TINT_COUNT] = {
+    { 56, 255, 122, "green" },     /* #38FF7A */
+    { 255, 154, 40, "orange" },    /* #FF9A28 */
+    { 255, 255, 255, "white" },    /* DJI's white */
+};
+static volatile int g_tint = TINT_WHITE;
+
 static float g_alpha = 1.f;                            /* the Opacity setting, 0..1 */
 
 /* premultiplied BGRA, source-over */
@@ -514,6 +528,11 @@ static void render(uint32_t *px, float pitch, float roll, int cam, int angle, in
     canvas c = { px, CARD_W, CARD_H };
     memset(px, 0, (size_t)CARD_W * (size_t)CARD_H * 4u);
     g_alpha = (float)(opacity < 10 ? 10 : opacity > 100 ? 100 : opacity) / 100.f;
+    int tint = __atomic_load_n(&g_tint, __ATOMIC_RELAXED);
+    if (tint < 0 || tint >= TINT_COUNT) tint = TINT_WHITE;
+    HUD.r = (float)TINTS[tint].r / 255.f;
+    HUD.g = (float)TINTS[tint].g / 255.f;
+    HUD.b = (float)TINTS[tint].b / 255.f;
     if (cam < 0 || cam >= NCAM) cam = 0;
 
     const float k_rad = 0.01745329252f;
@@ -1086,6 +1105,178 @@ static void *worker(void *arg) {
     return NULL;
 }
 
+/* ---- OSD colour: tint the original FC OSD atlases on the plugin level ------- */
+
+/* Embedded Wizard fetches the four flight-controller OSD atlases through
+ * EwLoadResource(descriptor, vmt_ResourcesBitmap). For a non-white colour we decode DJI's
+ * stock XBmpRes stream, scale its RGBA channels to the selected tint, re-encode it and hand
+ * the engine our variant; white passes DJI's own resource through untouched. When the colour
+ * changes, the live DisplayPort view is asked to reload its atlas. */
+
+typedef struct {                        /* ewextbmp.h XBmpFrameRes, 24 B */
+    int opq_x, opq_y, opq_w, opq_h;
+    unsigned int pixel1, pixel2;
+} tint_frame;
+
+typedef struct {                        /* ewextbmp.h XBmpRes, 80 B */
+    unsigned int magic;
+    int format;                         /* 1 = RGBA8888, straight alpha */
+    int frame_w, frame_h;
+    int delay, frames;
+    const unsigned short *mapping;
+    const tint_frame *frame_res;
+    const void *pixel1, *pixel2;
+    const unsigned int *clut;
+    int compressed;
+    const char *name;
+} tint_bmp;
+
+typedef struct {                        /* the 24-byte XVariant the UI passes to EwLoadResource */
+    const void *entries;
+    long count;
+    long reserved;
+} tint_variant;
+
+typedef struct {                        /* one entry of that variant, 16 B */
+    int lang, style;
+    const void *block;
+    int reserved;
+} tint_entry;
+
+#define TINT_ATLASES 4
+static const char *const TINT_ATLAS_NAMES[TINT_ATLASES] = {
+    "MxDisplayPortBFHDFont", "MxDisplayPortBFAutoFont",
+    "MxDisplayPortINAVHDFont", "MxDisplayPortINAVAutoFont",
+};
+
+typedef struct {
+    tint_entry entry;
+    tint_variant variant;
+    tint_bmp bmp;
+    tint_frame frame;
+    unsigned short mapping[2];
+    unsigned int clut[1];
+    unsigned char *stream;
+    int built;
+    int color;
+} tinted_atlas;
+
+static tinted_atlas g_tat[TINT_ATLASES];
+static const void *g_tint_stock[TINT_ATLASES];
+static int g_tint_stock_ready;
+static void *g_tint_view;               /* the live DisplayPort view, NULL once destroyed */
+static unsigned g_tint_served;
+
+static void tint_stock_resolve(void) {
+    if (g_tint_stock_ready) return;
+    g_tint_stock_ready = 1;
+    for (int k = 0; k < TINT_ATLASES; k++) {
+        g_tint_stock[k] = dlsym(RTLD_NEXT, TINT_ATLAS_NAMES[k]);
+        if (!g_tint_stock[k] && H) TG_LOG(H, TG_WARN, "%s not found; that OSD atlas stays untinted", TINT_ATLAS_NAMES[k]);
+    }
+}
+
+static int tint_build_atlas(int i, int color) {
+    tinted_atlas *a = &g_tat[i];
+    if (a->built && a->color == color) return a->stream != NULL;
+    free(a->stream);
+    memset(a, 0, sizeof *a);
+    a->built = 1;
+    a->color = color;
+    const void *desc = g_tint_stock[i];
+    if (!desc) return 0;
+    const tint_variant *v = desc;
+    const tint_entry *e = v->entries;
+    const tint_bmp *b = e ? e->block : NULL;
+    if (!b || !b->pixel1 || b->frames < 1 || !b->frame_res || b->frame_w <= 0 || b->frame_h <= 0) return 0;
+    const int fw = b->frame_w, fh = b->frame_h;
+    const size_t bytes = (size_t)fw * (size_t)fh * 4u;
+    unsigned char *px = malloc(bytes);
+    if (!px) return 0;
+    const unsigned char *src = (const unsigned char *)b->pixel1 + b->frame_res[0].pixel1;
+    if (tint_ew_unpack(src, bytes, px, bytes) != 0) {
+        free(px);
+        return 0;
+    }
+    const unsigned tr = TINTS[color].r, tg = TINTS[color].g, tb = TINTS[color].b;
+    for (size_t p = 0; p + 3 < bytes; p += 4) {
+        px[p + 0] = (unsigned char)((unsigned)px[p + 0] * tr / 255u);
+        px[p + 1] = (unsigned char)((unsigned)px[p + 1] * tg / 255u);
+        px[p + 2] = (unsigned char)((unsigned)px[p + 2] * tb / 255u);
+    }
+    size_t stream_len = 0;
+    unsigned char *stream = tint_ew_pack(px, bytes, &stream_len);
+    free(px);
+    if (!stream) return 0;
+    a->stream = stream;
+    a->mapping[0] = a->mapping[1] = 0xFFFF;
+    a->clut[0] = 0;
+    memset(&a->frame, 0, sizeof a->frame);
+    a->bmp.magic = 0x626D7064u;
+    a->bmp.format = 1;
+    a->bmp.frame_w = fw;
+    a->bmp.frame_h = fh;
+    a->bmp.frames = 1;
+    a->bmp.mapping = a->mapping;
+    a->bmp.frame_res = &a->frame;
+    a->bmp.pixel1 = stream;
+    a->bmp.pixel2 = stream;
+    a->bmp.clut = a->clut;
+    a->bmp.compressed = 1;
+    a->bmp.name = TINT_ATLAS_NAMES[i];
+    a->entry.lang = 0;
+    a->entry.style = 0;
+    a->entry.block = &a->bmp;
+    a->entry.reserved = 0;
+    a->variant.entries = &a->entry;
+    a->variant.count = 1;
+    a->variant.reserved = 0;
+    if (H) TG_LOG(H, TG_INFO, "%s tinted %s (%u B stream)", TINT_ATLAS_NAMES[i], TINTS[color].name, (unsigned)stream_len);
+    return 1;
+}
+
+__attribute__((visibility("default"))) void *EwLoadResource(const void *res, const void *vmt) {
+    static void *(*real)(const void *, const void *);
+    if (!real) real = (void *(*)(const void *, const void *))dlsym(RTLD_NEXT, "EwLoadResource");
+    if (!real) return 0;
+    int tint = __atomic_load_n(&g_tint, __ATOMIC_RELAXED);
+    if (tint != TINT_WHITE && res) {
+        tint_stock_resolve();
+        for (int i = 0; i < TINT_ATLASES; i++) {
+            if (g_tint_stock[i] != res) continue;
+            if (tint_build_atlas(i, tint)) {
+                g_tint_served++;
+                return real(&g_tat[i].variant, vmt);
+            }
+            break;
+        }
+    }
+    return real(res, vmt);
+}
+
+__attribute__((visibility("default"))) void DuDisplayPortView_onConfigChanged(void *view) {
+    static void (*real)(void *);
+    if (!real) real = (void (*)(void *))dlsym(RTLD_NEXT, "DuDisplayPortView_onConfigChanged");
+    __atomic_store_n(&g_tint_view, view, __ATOMIC_RELEASE);
+    if (real) real(view);
+}
+
+__attribute__((visibility("default"))) void DuDisplayPortView__Done(void *view) {
+    static void (*real)(void *);
+    if (!real) real = (void (*)(void *))dlsym(RTLD_NEXT, "DuDisplayPortView__Done");
+    void *expected = view;
+    __atomic_compare_exchange_n(&g_tint_view, &expected, NULL, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    if (real) real(view);
+}
+
+static void tint_reload_view_ui(void *arg) {
+    (void)arg;
+    void *view = __atomic_load_n(&g_tint_view, __ATOMIC_ACQUIRE);
+    void (*real)(void *) = (void (*)(void *))dlsym(RTLD_NEXT, "DuDisplayPortView_onConfigChanged");
+    if (view && real) real(view);
+}
+
+
 /* ---- settings and start/stop ----------------------------------------------- */
 
 static void read_config(void) {
@@ -1124,7 +1315,13 @@ static void read_config(void) {
     if (angle > 60) angle = 60;
     int flip_pitch = H->cfg_get(NULL, "flip_pitch", v, sizeof v) > 0 && v[0] == '1';
     int flip_roll = H->cfg_get(NULL, "flip_roll", v, sizeof v) > 0 && v[0] == '1';
+    char color[16] = "white";
+    if (H->cfg_get(NULL, "color", color, sizeof color) <= 0) snprintf(color, sizeof color, "white");
+    int tint = TINT_WHITE;
+    for (int i = 0; i < TINT_COUNT; i++)
+        if (!strcmp(color, TINTS[i].name)) tint = i;
     __atomic_store_n(&g_enabled, on, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_tint, tint, __ATOMIC_RELAXED);
     __atomic_store_n(&g_span, span, __ATOMIC_RELAXED);
     __atomic_store_n(&g_width, width, __ATOMIC_RELAXED);
     __atomic_store_n(&g_opacity, opacity, __ATOMIC_RELAXED);
@@ -1172,7 +1369,9 @@ static void stop_worker(void) {
 
 __attribute__((visibility("default"))) void tg_mod_changed(int what) {
     if (what != TG_CHANGED_CONFIG) return;
+    int old_tint = __atomic_load_n(&g_tint, __ATOMIC_RELAXED);
     read_config();
+    int new_tint = __atomic_load_n(&g_tint, __ATOMIC_RELAXED);
     int source = __atomic_load_n(&g_source, __ATOMIC_RELAXED);
     pthread_mutex_lock(&g_mu);
     if (__atomic_load_n(&g_enabled, __ATOMIC_RELAXED)) {
@@ -1183,6 +1382,11 @@ __attribute__((visibility("default"))) void tg_mod_changed(int what) {
     }
     pthread_mutex_unlock(&g_mu);
     if (!__atomic_load_n(&g_enabled, __ATOMIC_RELAXED)) status_set(D ? LADDER_OFF : LADDER_NO_DISPLAY);
+    if (new_tint != old_tint) {
+        if (H) TG_LOG(H, TG_INFO, "OSD colour: %s", TINTS[new_tint].name);
+        if (D && D->ui_post(tint_reload_view_ui, NULL) < 0)
+            TG_LOG(H, TG_INFO, "OSD colour applies when the OSD view next reloads");
+    }
 }
 
 __attribute__((visibility("default"))) int tg_mod_init(const tg_host *host) {
@@ -1191,6 +1395,8 @@ __attribute__((visibility("default"))) int tg_mod_init(const tg_host *host) {
     if (H->path(TG_PATH_KIND_RUN, NULL, run, sizeof run) > 0)
         snprintf(g_status_path, sizeof g_status_path, "%s/" TG_HOME_STATUS, run);
     read_config();
+    int tint = __atomic_load_n(&g_tint, __ATOMIC_RELAXED);
+    TG_LOG(H, TG_INFO, "OSD colour: %s", TINTS[tint].name);
     D = H->service_get(TG_SERVICE_DISPLAY, TG_DISPLAY_VERSION);
     if (D) D->ui_post(font_load, NULL);
     if (!D) {

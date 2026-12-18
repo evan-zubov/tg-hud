@@ -11,12 +11,22 @@ mods avoids colliding with the built-in `pitch_ladder` mod).
 
 ## What it does
 
-- Draws a HUD-style pitch ladder in OSD white: horizon line, 10° pitch rungs above and
-  below it (dashed below the horizon), claws at the inner ends, degree labels outside, and
-  the fixed flight-path/waterline symbol in the middle.
+- Draws a HUD-style pitch ladder in the selected OSD colour (default white): horizon line,
+  10° pitch rungs above and below it (dashed below the horizon), claws at the inner ends,
+  degree labels outside, and the fixed flight-path/waterline symbol in the middle.
 - Adds vertical side bars for battery (left, from pack voltage 2.5–4.2 V) and throttle stick
-  (right) as percentages, shifting from white to red as the battery empties or the throttle
-  nears full.
+  (right) as percentages, shifting from the selected colour to red as the battery empties or
+  the throttle nears full.
+- **Flight-OSD tint at plugin level:** the `color` setting selects `green` (`#38FF7A`),
+  `orange` (`#FF9A28`) or `white` (DJI's white). The plugin applies it to its own HUD and
+  interposes `EwLoadResource` to recolour DJI's original flight-controller OSD atlases
+  (`MxDisplayPort{BF,INAV}{HD,Auto}Font`) on the fly; changing the setting live reloads the
+  DisplayPort view. White passes DJI's atlases through untouched. Don't combine with another
+  mod that interposes `EwLoadResource`/`DuDisplayPortView_onConfigChanged` for the same OSD
+  atlases (e.g. a modified OSD Fonts build) — only one plugin should own that hook.
+  The goggles' own corner readouts (`DuFontOSDFontSize*`, e.g. battery/timer) use 8-bit
+  alpha-coverage glyphs without a palette and stay DJI's white; tinting those needs a
+  separate text-draw hook.
 - Default `Aircraft` attitude reads the flight controller's exact pitch and roll from the
   OSD inside DJI's process (turn on the pitch and roll readouts in the Betaflight/INAV OSD
   layout); nothing is sent on the bus and DJI's head tracking keeps working. `Head` mode
@@ -43,6 +53,7 @@ panel or another app's picture is shown.
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `enabled` | bool | `true` | Draw the ladder. |
+| `color` | enum | `white` | Whole-OSD tint: `green` (`#38FF7A`), `orange` (`#FF9A28`), `white`. |
 | `source` | enum | `Aircraft` | `Aircraft` = FC OSD pitch/roll; `Head` = goggles IMU. |
 | `camera` | enum | `O4` | Vertical FOV preset: `O4` (78.0°) or `O4 Pro` (131.3°). |
 | `angle` | int | `0` | Camera uptilt in degrees (`-30…60`), Aircraft mode only. |
@@ -87,6 +98,7 @@ mod.json                              # schema 3 standalone manifest
 contract.json                         # mod-specific constants
 gen/tg_evan_zubov_hud_contract.h      # generated from contract.json
 pitch_ladder.c                        # preload library source
+tint_ew.h                             # self-contained EW LZW stream codec for OSD tinting
 .github/workflows/ci.yml              # tinkerglass reusable mod-build / mod-release CI
 LICENSE, NOTICE, THIRD-PARTY-NOTICES  # AGPL-3.0-or-later and attributions
 ```

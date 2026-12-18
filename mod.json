@@ -42,6 +42,15 @@
       "live": true,
       "help": "The ladder over DJI's picture. Off: nothing is drawn."
     },
+    "color": {
+      "type": "enum",
+      "label": "OSD colour",
+      "default": "white",
+      "options": ["green", "orange", "white"],
+      "live": true,
+      "when": { "enabled": [true] },
+      "help": "Tint of the flight OSD and our pitch ladder: the original flight-controller OSD glyphs and the HUD. green = #38FF7A, orange = #FF9A28, white = DJI's white."
+    },
     "source": {
       "type": "enum",
       "label": "Attitude",
