@@ -85,6 +85,16 @@ static volatile int g_speed_valid, g_speed_val, g_speed_unit = SPEED_UNIT_UNKNOW
 static volatile int g_alt_valid, g_alt_d100, g_alt_dec, g_alt_unit = ALT_UNIT_UNKNOWN;
 static volatile int g_hdg_valid, g_hdg_val;
 
+/* Smoothed tape values at one render instant, filled from the shared filter state. */
+typedef struct {
+    int speed_ok, speed_unit;
+    float speed;
+    int alt_ok, alt_dec, alt_unit;
+    float alt;
+    int hdg_ok;
+    float hdg;
+} tape_view;
+
 /* Projection presets: camera model x live-view aspect ratio.
  *
  * The 16:9 entries are the same vertical FOV presets as DJI's Flight Path Vector. A 4:3 view
@@ -830,16 +840,16 @@ static void hpointer(canvas *c, float cx, float line_y, const char *value, const
     if (unit && unit[0]) text_center_fit(c, cx, body_mid + 18.f, unit, lh * 0.56f, maxw);
 }
 
-static void heading_tape(canvas *c, int valid, int hdg, const char *value, float lh) {
+static void heading_tape(canvas *c, int valid, float hdg, const char *value, float lh) {
     const float cx = (float)CARD_W * 0.5f, line_y = 86.f, half_w = 260.f;
     const float ppd = 5.0f, gh = lh * 0.80f;
     stroke(c, cx - half_w, line_y, cx + half_w, line_y, 2.5f);
     if (valid) {
         float span = half_w / ppd;
-        int base = (int)floorf(((float)hdg - span) / 5.f) * 5;
-        int end = (int)ceilf(((float)hdg + span) / 5.f) * 5;
+        int base = (int)floorf((hdg - span) / 5.f) * 5;
+        int end = (int)ceilf((hdg + span) / 5.f) * 5;
         for (int t = base; t <= end; t += 5) {
-            float dx = ((float)t - (float)hdg) * ppd;
+            float dx = ((float)t - hdg) * ppd;
             if (dx < -half_w - 0.5f || dx > half_w + 0.5f) continue;
             float x = cx + dx;
             int wrap = ((t % 360) + 360) % 360;
@@ -872,7 +882,7 @@ static void heading_tape(canvas *c, int valid, int hdg, const char *value, float
  * inner end pointing at the horizon, small numbers just outside the outer ends, and the fixed
  * waterline symbol (a circle on a line, with a tick above it) in the middle. */
 static void render(uint32_t *px, float pitch, float roll, int proj_idx, int angle, int span, int width, int opacity, int labels,
-                   int gauges, int batt, int thr) {
+                   int gauges, int batt, int thr, const tape_view *tv) {
     canvas c = { px, CARD_W, CARD_H };
     memset(px, 0, (size_t)CARD_W * (size_t)CARD_H * 4u);
     for (int y = 0; y < CARD_H; y++) { g_row_x0[y] = CARD_W; g_row_x1[y] = 0; }
@@ -967,30 +977,34 @@ static void render(uint32_t *px, float pitch, float roll, int proj_idx, int angl
         stroke(&c, pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1], th);
 
     /* F-16 style scrolling tapes: airspeed left, altitude right, heading across the top.
-     * Values come straight from the flight controller's OSD canvas; a tape without a readout
-     * shows its fixed pointer with dashes rather than stale numbers. */
+     * The values arrive already interpolated and filtered at the panel cadence; a tape
+     * without a readout shows its fixed pointer with dashes rather than stale numbers. */
     char tape_text[32];
     tape_scale sc;
-    int spd_ok = __atomic_load_n(&g_speed_valid, __ATOMIC_RELAXED);
-    int spd = __atomic_load_n(&g_speed_val, __ATOMIC_RELAXED);
-    int spd_unit = __atomic_load_n(&g_speed_unit, __ATOMIC_RELAXED);
+    int spd_ok = tv && tv->speed_ok;
+    int spd_unit = tv ? tv->speed_unit : SPEED_UNIT_UNKNOWN;
+    float spd = tv ? tv->speed : 0.f;
     speed_scale_for(spd_unit, &sc);
-    if (spd_ok) snprintf(tape_text, sizeof tape_text, "%d", spd);
-    vertical_tape(&c, 162.f, 120.f, -1, 0, spd_ok, (float)spd, &sc,
+    if (spd_ok) snprintf(tape_text, sizeof tape_text, "%d", (int)lrintf(spd));
+    vertical_tape(&c, 162.f, 120.f, -1, 0, spd_ok, spd, &sc,
                   spd_ok ? tape_text : "---", spd_ok ? speed_unit_text(spd_unit) : "", lh);
 
-    int alt_ok = __atomic_load_n(&g_alt_valid, __ATOMIC_RELAXED);
-    int32_t alt_d100 = __atomic_load_n(&g_alt_d100, __ATOMIC_RELAXED);
-    int alt_dec = __atomic_load_n(&g_alt_dec, __ATOMIC_RELAXED);
-    int alt_unit = __atomic_load_n(&g_alt_unit, __ATOMIC_RELAXED);
+    int alt_ok = tv && tv->alt_ok;
+    int alt_dec = tv ? tv->alt_dec : 0;
+    int alt_unit = tv ? tv->alt_unit : ALT_UNIT_UNKNOWN;
+    float alt = tv ? tv->alt : 0.f;
     alt_scale_for(alt_unit, &sc);
-    if (alt_ok) format_alt_value(tape_text, sizeof tape_text, alt_d100, alt_dec);
-    vertical_tape(&c, 784.f, 838.f, 1, 1, alt_ok, (float)alt_d100 / 100.f, &sc,
+    if (alt_ok) format_alt_value(tape_text, sizeof tape_text, (int32_t)lrintf(alt * 100.f), alt_dec);
+    vertical_tape(&c, 784.f, 838.f, 1, 1, alt_ok, alt, &sc,
                   alt_ok ? tape_text : "---", alt_ok ? alt_unit_text(alt_unit) : "", lh);
 
-    int hdg_ok = __atomic_load_n(&g_hdg_valid, __ATOMIC_RELAXED);
-    int hdg = __atomic_load_n(&g_hdg_val, __ATOMIC_RELAXED);
-    if (hdg_ok) snprintf(tape_text, sizeof tape_text, "%03d", hdg);
+    int hdg_ok = tv && tv->hdg_ok;
+    float hdg = tv ? tv->hdg : 0.f;
+    if (hdg_ok) {
+        int hdg_show = (int)lrintf(hdg) % 360;
+        if (hdg_show < 0) hdg_show += 360;
+        snprintf(tape_text, sizeof tape_text, "%03d", hdg_show);
+    }
     heading_tape(&c, hdg_ok, hdg, hdg_ok ? tape_text : "---", lh);
 
     /* battery and throttle bars in the bottom corners, clear of the tape bands */
@@ -1606,6 +1620,134 @@ static void attitude_at(attitude_interp *att, attitude_smooth *sm, uint64_t peri
 }
 
 
+/* ---- scalar tape interpolation and smoothing: speed, altitude, heading ---- */
+
+/* Same two-stage treatment as the pitch ladder: linear interpolation between source updates
+ * on a one-sample delay, then a One Euro filter clocked on the panel's fixed tick grid. A
+ * non-zero wrap (360 for heading) uses shortest-arc differences so 359<->0 does not spin the
+ * tape or the filter the long way round. */
+typedef struct {
+    int valid;
+    uint64_t t0, t1;
+    float v0, v1;
+} scalar_interp;
+
+typedef struct {
+    int valid;
+    uint64_t t_us;
+    float v, prev, d;
+} scalar_smooth;
+
+typedef struct {
+    scalar_interp in;
+    scalar_smooth sm;
+    float wrap;
+} scalar_track;
+
+static float scalar_diff(float d, float wrap) {
+    if (wrap <= 0.f) return d;
+    const float half = wrap * 0.5f;
+    while (d > half) d -= wrap;
+    while (d < -half) d += wrap;
+    return d;
+}
+
+static float scalar_norm(float v, float wrap) {
+    if (wrap <= 0.f) return v;
+    while (v >= wrap) v -= wrap;
+    while (v < 0.f) v += wrap;
+    return v;
+}
+
+static void scalar_reset(scalar_track *tr) {
+    tr->in.valid = 0;
+    tr->sm.valid = 0;
+}
+
+static void scalar_push(scalar_track *tr, float v, uint64_t t_us) {
+    scalar_interp *s = &tr->in;
+    v = scalar_norm(v, tr->wrap);
+    if (!s->valid) {
+        s->valid = 1;
+        s->t0 = s->t1 = t_us;
+        s->v0 = s->v1 = v;
+        return;
+    }
+    if (t_us <= s->t1) {
+        s->v1 = v;
+        return;
+    }
+    s->t0 = s->t1;
+    s->v0 = s->v1;
+    s->t1 = t_us;
+    s->v1 = v;
+    if (s->t1 - s->t0 > 500000u) {       /* a long gap: snap instead of sweeping */
+        s->t0 = s->t1;
+        s->v0 = s->v1;
+    }
+}
+
+static float scalar_sample(const scalar_interp *s, float wrap, uint64_t t_us) {
+    if (!s->valid) return 0.f;
+    const uint64_t span = s->t1 - s->t0;
+    if (!span) return s->v1;
+    float alpha = (float)((double)((int64_t)(t_us - s->t1)) / (double)span);
+    if (alpha < 0.f) alpha = 0.f;
+    if (alpha > 1.f) alpha = 1.f;
+    return scalar_norm(s->v0 + scalar_diff(s->v1 - s->v0, wrap) * alpha, wrap);
+}
+
+static void scalar_smooth_step(float wrap, scalar_smooth *s, float v, uint64_t t_us) {
+    v = scalar_norm(v, wrap);
+    if (!s->valid) {
+        s->valid = 1;
+        s->t_us = t_us;
+        s->v = s->prev = v;
+        s->d = 0.f;
+        return;
+    }
+    if (t_us <= s->t_us) return;
+    const float dt = (float)(t_us - s->t_us) / 1000000.f;
+    s->t_us = t_us;
+    if (dt > 0.5f) {                     /* a long gap: snap instead of sweeping */
+        s->v = s->prev = v;
+        s->d = 0.f;
+        return;
+    }
+    const float ad = oe_alpha(OE_D_CUTOFF, dt);
+    s->d += (scalar_diff(v - s->prev, wrap) / dt - s->d) * ad;
+    const float a = oe_alpha(OE_MIN_CUTOFF + OE_BETA * fabsf(s->d), dt);
+    s->v = scalar_norm(s->v + scalar_diff(v - s->v, wrap) * a, wrap);
+    s->prev = v;
+}
+
+static void scalar_clock(scalar_track *tr, uint64_t period_us, uint64_t t_us) {
+    if (!tr->in.valid || period_us < 1000u) return;
+    scalar_smooth *sm = &tr->sm;
+    if (!sm->valid) {
+        scalar_smooth_step(tr->wrap, sm, scalar_sample(&tr->in, tr->wrap, t_us), t_us);
+        return;
+    }
+    if (t_us <= sm->t_us) return;
+    if (t_us - sm->t_us > 500000u) {     /* a long gap: snap instead of sweeping */
+        scalar_smooth_step(tr->wrap, sm, scalar_sample(&tr->in, tr->wrap, t_us), t_us);
+        return;
+    }
+    while (t_us >= sm->t_us + period_us) {
+        const uint64_t tick = sm->t_us + period_us;
+        scalar_smooth_step(tr->wrap, sm, scalar_sample(&tr->in, tr->wrap, tick), tick);
+    }
+}
+
+static float scalar_at(scalar_track *tr, uint64_t period_us, uint64_t t_us) {
+    scalar_clock(tr, period_us, t_us);
+    float v = scalar_sample(&tr->in, tr->wrap, t_us);
+    scalar_smooth view = tr->sm;
+    scalar_smooth_step(tr->wrap, &view, v, t_us);
+    return view.v;
+}
+
+
 /* ---- direct GFX1 output: present the card at the panel's refresh rate --------- */
 
 /* dji_glasses owns GFX0 (the stock UI) on VOP0; GFX1 (plane 6, order 1, below GFX0's order 2)
@@ -1730,9 +1872,72 @@ static char g_arhome_marker[400];
 static pthread_mutex_t g_ai_mu = PTHREAD_MUTEX_INITIALIZER;
 static attitude_interp g_ai;
 static attitude_smooth g_as;
+enum { TAPE_SPEED = 0, TAPE_ALT = 1, TAPE_HDG = 2, TAPE_COUNT = 3 };
+static scalar_track g_tt[TAPE_COUNT];
 static volatile int g_feed_ok;
 static volatile uint64_t g_panel_us = 16667u;
 static volatile unsigned long g_render_count;
+
+static void tape_state_init(void) {
+    pthread_mutex_lock(&g_ai_mu);
+    memset(&g_ai, 0, sizeof g_ai);
+    memset(&g_as, 0, sizeof g_as);
+    memset(g_tt, 0, sizeof g_tt);
+    g_tt[TAPE_HDG].wrap = 360.f;
+    pthread_mutex_unlock(&g_ai_mu);
+}
+
+static void tape_push_shared(int idx, float v, uint64_t t_us) {
+    pthread_mutex_lock(&g_ai_mu);
+    scalar_push(&g_tt[idx], v, t_us);
+    pthread_mutex_unlock(&g_ai_mu);
+}
+
+static void tape_reset_shared(int idx) {
+    pthread_mutex_lock(&g_ai_mu);
+    scalar_reset(&g_tt[idx]);
+    pthread_mutex_unlock(&g_ai_mu);
+}
+
+static void tape_clock_shared(uint64_t period_us, uint64_t t_us) {
+    pthread_mutex_lock(&g_ai_mu);
+    for (int i = 0; i < TAPE_COUNT; i++)
+        if (g_tt[i].in.valid) scalar_clock(&g_tt[i], period_us, t_us);
+    pthread_mutex_unlock(&g_ai_mu);
+}
+
+/* Fill the smoothed readouts for one render instant. Raw validity/units come from the OSD
+ * parser; the values themselves come from the interpolated + filtered tracks. */
+static void tape_at_shared(uint64_t period_us, uint64_t t_us, tape_view *tv) {
+    memset(tv, 0, sizeof *tv);
+    int sv = __atomic_load_n(&g_speed_valid, __ATOMIC_RELAXED);
+    int sval = __atomic_load_n(&g_speed_val, __ATOMIC_RELAXED);
+    int su = __atomic_load_n(&g_speed_unit, __ATOMIC_RELAXED);
+    int av = __atomic_load_n(&g_alt_valid, __ATOMIC_RELAXED);
+    int ad100 = __atomic_load_n(&g_alt_d100, __ATOMIC_RELAXED);
+    int adec = __atomic_load_n(&g_alt_dec, __ATOMIC_RELAXED);
+    int au = __atomic_load_n(&g_alt_unit, __ATOMIC_RELAXED);
+    int hv = __atomic_load_n(&g_hdg_valid, __ATOMIC_RELAXED);
+    int hval = __atomic_load_n(&g_hdg_val, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&g_ai_mu);
+    if (sv) {
+        tv->speed_ok = 1;
+        tv->speed_unit = su;
+        tv->speed = g_tt[TAPE_SPEED].in.valid ? scalar_at(&g_tt[TAPE_SPEED], period_us, t_us) : (float)sval;
+    }
+    if (av) {
+        tv->alt_ok = 1;
+        tv->alt_dec = adec;
+        tv->alt_unit = au;
+        tv->alt = g_tt[TAPE_ALT].in.valid ? scalar_at(&g_tt[TAPE_ALT], period_us, t_us)
+                                         : (float)ad100 / 100.f;
+    }
+    if (hv) {
+        tv->hdg_ok = 1;
+        tv->hdg = g_tt[TAPE_HDG].in.valid ? scalar_at(&g_tt[TAPE_HDG], period_us, t_us) : (float)hval;
+    }
+    pthread_mutex_unlock(&g_ai_mu);
+}
 
 static void att_push_shared(float pitch, float roll, uint64_t t_us) {
     pthread_mutex_lock(&g_ai_mu);
@@ -1769,7 +1974,9 @@ static void att_debug_shared(uint64_t period_us, uint64_t t_us, float *pitch, fl
     pthread_mutex_unlock(&g_ai_mu);
 }
 
-static void hud_render_current(uint32_t *px, float pitch, float roll) {
+static void hud_render_current(uint32_t *px, float pitch, float roll, uint64_t period_us, uint64_t t_us) {
+    tape_view tv;
+    tape_at_shared(period_us, t_us, &tv);
     int src = __atomic_load_n(&g_source, __ATOMIC_RELAXED);
     int angle = src == SRC_AIRCRAFT ? __atomic_load_n(&g_angle, __ATOMIC_RELAXED) : 0;
     render(px, pitch, roll, __atomic_load_n(&g_proj, __ATOMIC_RELAXED), angle,
@@ -1778,7 +1985,7 @@ static void hud_render_current(uint32_t *px, float pitch, float roll) {
            __atomic_load_n(&g_labels, __ATOMIC_RELAXED),
            __atomic_load_n(&g_gauges, __ATOMIC_RELAXED), __atomic_load_n(&g_batt_pct, __ATOMIC_RELAXED),
            __atomic_load_n(&g_thr_pct, __ATOMIC_RELAXED) >= 0
-               ? __atomic_load_n(&g_thr_pct, __ATOMIC_RELAXED) : rc_throttle());
+               ? __atomic_load_n(&g_thr_pct, __ATOMIC_RELAXED) : rc_throttle(), &tv);
 }
 
 static int prop_is(const char *name, const char *want) {
@@ -2119,7 +2326,7 @@ static void *panel_thread(void *arg) {
         float pitch, roll;
         uint64_t period = __atomic_load_n(&g_panel_us, __ATOMIC_RELAXED);
         if (!att_at_shared(period, render_us, &pitch, &roll)) continue;
-        hud_render_current((uint32_t *)g_dir.stage, pitch, roll);
+        hud_render_current((uint32_t *)g_dir.stage, pitch, roll, period, render_us);
         direct_copy_frame(slot);
         *(uint64_t *)((uint8_t *)g_dir.desc[slot] + DIRECT_FRM_PTS) = render_us;
         if (g_dir.mem_sync)
@@ -2211,8 +2418,10 @@ static void *worker(void *arg) {
     int fd = -1, last_open = TG_HUB_OK, last_event = TG_HUB_OK, logged_overlay = 0;
     long long next_try = 0, next_frame = 0;
     uint64_t last_sample = 0;
-    memset(&g_ai, 0, sizeof g_ai);
-    memset(&g_as, 0, sizeof g_as);
+    tape_state_init();
+    int tape_spd_ok = 0, tape_spd = -1, tape_spd_unit = -1;
+    int tape_alt_ok = 0, tape_alt_d100 = 0, tape_alt_unit = -1;
+    int tape_hdg_ok = 0, tape_hdg = -1;
     float raw_pitch = 0.f, raw_roll = 0.f;
     int raw_valid = 0, have = 0, seen_push = 0;
     uint64_t last_debug = 0, lost_since = 0;
@@ -2377,6 +2586,58 @@ static void *worker(void *arg) {
             }
         }
 
+        /* Feed the tape filters: push a new sample when the OSD readout changes, and reset on
+         * validity/unit changes so a reappearing readout starts at its new value. */
+        uint64_t tape_now = now_us();
+        int raw_spd_ok = __atomic_load_n(&g_speed_valid, __ATOMIC_RELAXED);
+        if (raw_spd_ok) {
+            int val = __atomic_load_n(&g_speed_val, __ATOMIC_RELAXED);
+            int unit = __atomic_load_n(&g_speed_unit, __ATOMIC_RELAXED);
+            if (!tape_spd_ok || unit != tape_spd_unit) tape_reset_shared(TAPE_SPEED);
+            if (!tape_spd_ok || val != tape_spd || unit != tape_spd_unit) {
+                tape_push_shared(TAPE_SPEED, (float)val, tape_now);
+                tape_spd = val;
+                tape_spd_unit = unit;
+            }
+            tape_spd_ok = 1;
+        } else if (tape_spd_ok) {
+            tape_reset_shared(TAPE_SPEED);
+            tape_spd_ok = 0;
+            tape_spd = -1;
+            tape_spd_unit = -1;
+        }
+        int raw_alt_ok = __atomic_load_n(&g_alt_valid, __ATOMIC_RELAXED);
+        if (raw_alt_ok) {
+            int d100 = __atomic_load_n(&g_alt_d100, __ATOMIC_RELAXED);
+            int unit = __atomic_load_n(&g_alt_unit, __ATOMIC_RELAXED);
+            if (!tape_alt_ok || unit != tape_alt_unit) tape_reset_shared(TAPE_ALT);
+            if (!tape_alt_ok || d100 != tape_alt_d100 || unit != tape_alt_unit) {
+                tape_push_shared(TAPE_ALT, (float)d100 / 100.f, tape_now);
+                tape_alt_d100 = d100;
+                tape_alt_unit = unit;
+            }
+            tape_alt_ok = 1;
+        } else if (tape_alt_ok) {
+            tape_reset_shared(TAPE_ALT);
+            tape_alt_ok = 0;
+            tape_alt_d100 = 0;
+            tape_alt_unit = -1;
+        }
+        int raw_hdg_ok = __atomic_load_n(&g_hdg_valid, __ATOMIC_RELAXED);
+        if (raw_hdg_ok) {
+            int val = __atomic_load_n(&g_hdg_val, __ATOMIC_RELAXED);
+            if (!tape_hdg_ok) tape_reset_shared(TAPE_HDG);
+            if (!tape_hdg_ok || val != tape_hdg) {
+                tape_push_shared(TAPE_HDG, (float)val, tape_now);
+                tape_hdg = val;
+            }
+            tape_hdg_ok = 1;
+        } else if (tape_hdg_ok) {
+            tape_reset_shared(TAPE_HDG);
+            tape_hdg_ok = 0;
+            tape_hdg = -1;
+        }
+
         uint64_t feed_now = now_us();
         __atomic_store_n(&g_feed_ok, have && feed_now >= last_sample && feed_now - last_sample <= STALE_US,
                          __ATOMIC_RELAXED);
@@ -2386,7 +2647,11 @@ static void *worker(void *arg) {
          * with a free-running timer. If the UI goes completely idle (no frame for STALL_MS),
          * write one card anyway so the next redraw picks it up; without core.display's
          * frame counter, fall back to the free-running FRAME_MS timer. */
-        if (!direct_ok) att_clock_shared(panel_us, now_us());
+        if (!direct_ok) {
+            uint64_t cu = now_us();
+            att_clock_shared(panel_us, cu);
+            tape_clock_shared(panel_us, cu);
+        }
 
         long long t = now_ms();
         if (t - last_panel_ms >= 2000) {
@@ -2462,7 +2727,7 @@ static void *worker(void *arg) {
                 }
             }
             if (g_ov.map) {
-                hud_render_current(g_frame, pitch, roll);
+                hud_render_current(g_frame, pitch, roll, panel_us, render_us);
                 overlay_write(g_frame);
                 __atomic_add_fetch(&g_render_count, 1, __ATOMIC_RELAXED);
             }

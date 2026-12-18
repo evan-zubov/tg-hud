@@ -72,7 +72,11 @@ head-IMU samples) and then filtered with a One Euro filter (`min_cutoff = 0.6` H
 `beta = 0.02` Hz per deg/s of angular rate, `d_cutoff = 1.0` Hz on the speed estimate) so
 noise is suppressed at rest while fast maneuvers pass with little lag. The filter runs on a
 fixed tick grid at the panel's actual refresh rate, read from `/proc/display/timing` (59.94 Hz
-or 100.08 Hz, 60 Hz fallback).
+or 100.08 Hz, 60 Hz fallback). The airspeed, altitude and heading tapes get the same linear
+interpolation between OSD updates and the same One Euro filter on the panel tick grid; heading
+uses shortest-arc differences across 360° so the tape and filter do not spin the long way
+round through north, and each tape resets/snaps on a unit change, a long gap, or when its OSD
+readout disappears and reappears.
 
 **Direct GFX1 presentation at panel refresh:** the HUD renders and pushes one straight-alpha
 960x1080 BGRA card to the display's GFX1 plane (below the stock UI's GFX0) once per panel
