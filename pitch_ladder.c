@@ -181,15 +181,23 @@ typedef struct {
     int w, h;
 } canvas;
 
-/* Per-row drawn extents of the current frame (for a sparse copy into the ION frame). */
-static int16_t g_row_x0[CARD_H], g_row_x1[CARD_H];
+/* Per-row 16-pixel-block occupancy of the current frame (sparse clear and ION copy). */
+#define ROW_BLOCKS ((CARD_W + 15) / 16)
+static uint64_t g_row_bits[CARD_H];
+static uint8_t g_hud_cov[256];              /* coverage byte -> final alpha under g_alpha */
 
 typedef struct {
     float r, g, b, a;             /* 0..1 */
+    uint8_t r8, g8, b8;           /* cached colour bytes for plot() */
 } ink;
 
-static const ink SHADOW = { 0, 0, 0, 0.42f };
-static ink HUD = { 1.f, 1.f, 1.f, 1.f };             /* selected OSD colour */
+static ink HUD = { 1.f, 1.f, 1.f, 1.f, 255, 255, 255 };   /* selected OSD colour */
+
+static inline void ink_sync(ink *in) {
+    in->r8 = (uint8_t)(in->r * 255.f + 0.5f);
+    in->g8 = (uint8_t)(in->g * 255.f + 0.5f);
+    in->b8 = (uint8_t)(in->b * 255.f + 0.5f);
+}
 
 /* The menu selects one tint for both the original flight-controller OSD and our HUD. */
 enum { TINT_GREEN = 0, TINT_ORANGE = 1, TINT_WHITE = 2, TINT_COUNT = 3 };
@@ -207,28 +215,22 @@ static float g_alpha = 1.f;                            /* the Opacity setting, 0
 
 /* straight-alpha BGRA, source-over (the VOP multiplies RGB by alpha itself) */
 static uint32_t g_recip_a[256];                 /* 2^24 / a */
-static inline void plot(canvas *c, int x, int y, const ink *in, float cov) {
-    if ((unsigned)x >= (unsigned)c->w || (unsigned)y >= (unsigned)c->h || cov <= 0.f) return;
-    if (cov > 1.f) cov = 1.f;
-    float a = in->a * cov * g_alpha;
-    unsigned as = (unsigned)(a * 255.f + 0.5f);
-    if (as == 0) return;
-    if (as > 255) as = 255;
-    unsigned sr = (unsigned)(in->r * 255.f + 0.5f);
-    unsigned sg = (unsigned)(in->g * 255.f + 0.5f);
-    unsigned sb = (unsigned)(in->b * 255.f + 0.5f);
-    uint32_t *p = &c->px[(size_t)y * (size_t)c->w + (size_t)x];
+/* Straight-alpha source-over of one already resolved pixel colour (bytes and final alpha). */
+static inline void blend_pixel(uint32_t *p, unsigned sr, unsigned sg, unsigned sb, unsigned as) {
+    if (as == 255) {
+        *p = (255u << 24) | (sr << 16) | (sg << 8) | sb;
+        return;
+    }
     uint32_t v = *p;
     unsigned ad = v >> 24;
     if (ad == 0) {
         *p = (as << 24) | (sr << 16) | (sg << 8) | sb;
-    } else if (as == 255 || ad == 255) {
+    } else if (ad == 255) {
         unsigned dr = (v >> 16) & 255u, dg = (v >> 8) & 255u, db = v & 255u;
         unsigned r = (sr * as + dr * (255u - as) + 127u) / 255u;
         unsigned g = (sg * as + dg * (255u - as) + 127u) / 255u;
         unsigned b = (sb * as + db * (255u - as) + 127u) / 255u;
-        unsigned oa = ad == 255 ? 255u : as;
-        *p = (oa << 24) | (r << 16) | (g << 8) | b;
+        *p = (255u << 24) | (r << 16) | (g << 8) | b;
     } else {
         unsigned wd = (ad * (255u - as) + 127u) / 255u;
         unsigned oa = as + wd;
@@ -241,13 +243,53 @@ static inline void plot(canvas *c, int x, int y, const ink *in, float cov) {
         if (r > 255u) r = 255u; if (g > 255u) g = 255u; if (b > 255u) b = 255u;
         *p = (oa << 24) | (r << 16) | (g << 8) | b;
     }
-    if (x < g_row_x0[y]) g_row_x0[y] = (int16_t)x;
-    if (x + 1 > g_row_x1[y]) g_row_x1[y] = (int16_t)(x + 1);
+}
+
+static inline void plot_premul(canvas *c, int x, int y, unsigned sr, unsigned sg, unsigned sb, unsigned as) {
+    if ((unsigned)x >= (unsigned)c->w || (unsigned)y >= (unsigned)c->h || as == 0) return;
+    blend_pixel(&c->px[(size_t)y * (size_t)c->w + (size_t)x], sr, sg, sb, as);
+    g_row_bits[y] |= 1ULL << (x >> 4);
+}
+
+/* One horizontal run of the same colour: touches the row occupancy once and skips overhead
+ * for the dense spans inside the arrow fills and gauge fills. */
+static inline void fill_run(canvas *c, int y, int x0, int x1, unsigned sr, unsigned sg, unsigned sb, unsigned as) {
+    if (x0 < 0) x0 = 0;
+    if (x1 > c->w) x1 = c->w;
+    if (x1 <= x0 || y < 0 || y >= c->h || as == 0) return;
+    int b0 = x0 >> 4, b1 = (x1 - 1) >> 4;
+    int nb = b1 - b0 + 1;
+    g_row_bits[y] |= ((nb == 64 ? ~0ULL : ((1ULL << nb) - 1ULL)) << b0);
+    uint32_t *p = &c->px[(size_t)y * (size_t)c->w + (size_t)x0];
+    if (as == 255) {
+        uint32_t col = (255u << 24) | (sr << 16) | (sg << 8) | sb;
+        for (int x = x0; x < x1; x++) *p++ = col;
+    } else {
+        for (int x = x0; x < x1; x++, p++) blend_pixel(p, sr, sg, sb, as);
+    }
+}
+
+static inline void plot(canvas *c, int x, int y, const ink *in, float cov) {
+    if ((unsigned)x >= (unsigned)c->w || (unsigned)y >= (unsigned)c->h || cov <= 0.f) return;
+    if (cov > 1.f) cov = 1.f;
+    float a = in->a * cov * g_alpha;
+    unsigned as = (unsigned)(a * 255.f + 0.5f);
+    if (as == 0) return;
+    if (as > 255) as = 255;
+    plot_premul(c, x, y, in->r8, in->g8, in->b8, as);
 }
 
 
 /* A thick line with a one-pixel-wide edge, so it stays readable over bright video. Walked along
  * its longer axis: a few rows per column instead of the whole bounding box. */
+static inline unsigned ink_alpha(const ink *in, float cov) {
+    if (cov <= 0.f) return 0;
+    if (cov > 1.f) cov = 1.f;
+    float a = in->a * cov * g_alpha;
+    unsigned as = (unsigned)(a * 255.f + 0.5f);
+    return as > 255u ? 255u : as;
+}
+
 static void segment(canvas *c, float x0, float y0, float x1, float y1, float th, const ink *in) {
     float dx = x1 - x0, dy = y1 - y0, len2 = dx * dx + dy * dy;
     float r = th * 0.5f;
@@ -264,6 +306,82 @@ static void segment(canvas *c, float x0, float y0, float x1, float y1, float th,
                 float cov = r + 0.5f - sqrtf(qx * qx + qy * qy);
                 if (cov > 0.f) plot(c, x, y, in, cov);
             }
+        return;
+    }
+    if (dy == 0.f) {                         /* horizontal: alpha constant along each row */
+        const float xmin = fminf(x0, x1), xmax = fmaxf(x0, x1);
+        int a = (int)floorf(xmin - r - 1.f), b = (int)ceilf(xmax + r + 1.f);
+        if (a < 0) a = 0;
+        if (b >= c->w) b = c->w - 1;
+        int bi0 = (int)ceilf(xmin - 0.5f), bi1 = (int)floorf(xmax - 0.5f);
+        if (bi0 < a) bi0 = a;
+        if (bi1 > b) bi1 = b;
+        int ka = (int)floorf(y0 - r - 1.f), kb = (int)ceilf(y0 + r + 1.f);
+        if (ka < 0) ka = 0;
+        if (kb >= c->h) kb = c->h - 1;
+        for (int k = ka; k <= kb; k++) {
+            float cov = r + 0.5f - fabsf((float)k + 0.5f - y0);
+            unsigned as = ink_alpha(in, cov);
+            if (as) fill_run(c, k, bi0, bi1 + 1, in->r8, in->g8, in->b8, as);
+        }
+        for (int i = a; i <= b; i++) {
+            if (i >= bi0 && i <= bi1) continue;
+            const float x = (float)i + 0.5f;
+            const float ex = x < xmin ? x0 : x1, ey = y0;
+            int ya = (int)floorf(ey - r - 1.f), yb = (int)ceilf(ey + r + 1.f);
+            if (ya < 0) ya = 0;
+            if (yb >= c->h) yb = c->h - 1;
+            for (int k = ya; k <= yb; k++) {
+                float qx = x - ex, qy = (float)k + 0.5f - ey;
+                float cov = r + 0.5f - sqrtf(qx * qx + qy * qy);
+                if (cov > 0.f) plot(c, i, k, in, cov);
+            }
+        }
+        return;
+    }
+    if (dx == 0.f) {                         /* vertical: alpha constant along each column */
+        const float ymin = fminf(y0, y1), ymax = fmaxf(y0, y1);
+        int a = (int)floorf(ymin - r - 1.f), b = (int)ceilf(ymax + r + 1.f);
+        if (a < 0) a = 0;
+        if (b >= c->h) b = c->h - 1;
+        int bj0 = (int)ceilf(ymin - 0.5f), bj1 = (int)floorf(ymax - 0.5f);
+        if (bj0 < a) bj0 = a;
+        if (bj1 > b) bj1 = b;
+        int ka = (int)floorf(x0 - r - 1.f), kb = (int)ceilf(x0 + r + 1.f);
+        if (ka < 0) ka = 0;
+        if (kb >= c->w) kb = c->w - 1;
+        int xs[16], nx = 0;
+        unsigned asv[16];
+        uint64_t bmask = 0;
+        for (int k = ka; k <= kb && nx < 16; k++) {
+            float cov = r + 0.5f - fabsf((float)k + 0.5f - x0);
+            unsigned as = ink_alpha(in, cov);
+            if (!as) continue;
+            xs[nx] = k;
+            asv[nx++] = as;
+            bmask |= 1ULL << (k >> 4);
+        }
+        if (nx > 0 && bj1 >= bj0) {
+            const unsigned sr = in->r8, sg = in->g8, sb = in->b8;
+            for (int i = bj0; i <= bj1; i++) {
+                g_row_bits[i] |= bmask;
+                uint32_t *row = &c->px[(size_t)i * (size_t)c->w];
+                for (int q = 0; q < nx; q++) blend_pixel(&row[xs[q]], sr, sg, sb, asv[q]);
+            }
+        }
+        for (int i = a; i <= b; i++) {
+            if (i >= bj0 && i <= bj1) continue;
+            const float y = (float)i + 0.5f;
+            const float ex = y < ymin ? x0 : x1, ey = y < ymin ? y0 : y1;
+            int xa = (int)floorf(ex - r - 1.f), xb = (int)ceilf(ex + r + 1.f);
+            if (xa < 0) xa = 0;
+            if (xb >= c->w) xb = c->w - 1;
+            for (int k = xa; k <= xb; k++) {
+                float qx = (float)k + 0.5f - ex, qy = y - ey;
+                float cov = r + 0.5f - sqrtf(qx * qx + qy * qy);
+                if (cov > 0.f) plot(c, k, i, in, cov);
+            }
+        }
         return;
     }
     const float len = sqrtf(len2);
@@ -526,21 +644,52 @@ static void text_draw(canvas *c, const frame *f, const char *text, float lx, flo
     }
     float baseline = ly - (top + bottom) * 0.5f;
     float pen = lx - w * 0.5f;
+    const int aligned = (f->sin == 0.f && f->cos == 1.f);
+    const int unit_scale = aligned && (scale == 1.f);
+    const unsigned hr = HUD.r8, hg = HUD.g8, hb = HUD.b8;
     for (const char *p = text; *p; p++) {
         const fglyph *g = fglyph_get(face, *p);
         if (!g) { pen += 10.f * scale; continue; }
-        for (int j = 0; j < g->h; j++) {
-            for (int i = 0; i < g->w; i++) {
-                unsigned a = g->cov[(size_t)j * (size_t)g->w + (size_t)i];
-                if (!a) continue;
-                float cov = (float)a / 255.f;
-                float px = pen + (float)(g->ox + i) * scale;
-                float py = baseline + (float)(g->oy + j) * scale;
-                float x, y;
-                project(f, px + 1.4f, py + 1.4f, &x, &y);
-                plot(c, (int)floorf(x), (int)floorf(y), &SHADOW, cov * 0.9f);
-                project(f, px, py, &x, &y);
-                plot(c, (int)floorf(x), (int)floorf(y), &HUD, cov);
+        if (unit_scale) {
+            const int gx = (int)floorf(pen) + g->ox;
+            const int gy = (int)floorf(baseline) + g->oy;
+            for (int j = 0; j < g->h; j++) {
+                const unsigned char *row = g->cov + (size_t)j * (size_t)g->w;
+                const int py = gy + j;
+                for (int i = 0; i < g->w; i++) {
+                    unsigned a = row[i];
+                    if (!a) continue;
+                    plot_premul(c, gx + i, py, hr, hg, hb, g_hud_cov[a]);
+                }
+            }
+        } else if (aligned) {
+            const float gx = pen + (float)g->ox * scale;
+            const float gy = baseline + (float)g->oy * scale;
+            int xs[64];
+            const int packed = g->w <= 64;
+            if (packed)
+                for (int i = 0; i < g->w; i++) xs[i] = (int)floorf(gx + (float)i * scale);
+            for (int j = 0; j < g->h; j++) {
+                const unsigned char *row = g->cov + (size_t)j * (size_t)g->w;
+                const int py = (int)floorf(gy + (float)j * scale);
+                for (int i = 0; i < g->w; i++) {
+                    unsigned a = row[i];
+                    if (!a) continue;
+                    const int px = packed ? xs[i] : (int)floorf(gx + (float)i * scale);
+                    plot_premul(c, px, py, hr, hg, hb, g_hud_cov[a]);
+                }
+            }
+        } else {
+            for (int j = 0; j < g->h; j++) {
+                for (int i = 0; i < g->w; i++) {
+                    unsigned a = g->cov[(size_t)j * (size_t)g->w + (size_t)i];
+                    if (!a) continue;
+                    float px = pen + (float)(g->ox + i) * scale;
+                    float py = baseline + (float)(g->oy + j) * scale;
+                    float x, y;
+                    project(f, px, py, &x, &y);
+                    plot_premul(c, (int)floorf(x), (int)floorf(y), hr, hg, hb, g_hud_cov[a]);
+                }
             }
         }
         pen += (float)g->adv * scale;
@@ -589,10 +738,11 @@ static ink gauge_ink(int pct, int red_high) {
     float t = red_high ? ((float)pct - 50.f) / 50.f : (50.f - (float)pct) / 50.f;
     if (t <= 0.f) return in;
     if (t > 1.f) t = 1.f;
-    const ink red = { 1.f, 0.19f, 0.14f, 1.f };
+    const ink red = { 1.f, 0.19f, 0.14f, 1.f, 255, 48, 36 };
     in.r += (red.r - in.r) * t;
     in.g += (red.g - in.g) * t;
     in.b += (red.b - in.b) * t;
+    ink_sync(&in);
     return in;
 }
 
@@ -610,11 +760,13 @@ static void gauge(canvas *c, float x, float y0, float y1, int pct, int red_high)
          * overlapping anti-aliased rows would make the bar's alpha depend on where its top edge
          * falls, i.e. on the value itself. */
         const ink fill = gauge_ink(pct, red_high);
+        unsigned as = (unsigned)(fill.a * g_alpha * 255.f + 0.5f);
+        if (as > 255) as = 255;
+        unsigned sr = fill.r8, sg = fill.g8, sb = fill.b8;
         float top = y1 - (y1 - y0) * (float)pct / 100.f;
         int xa = (int)ceilf(x - w * 0.5f), xb = (int)floorf(x + w * 0.5f);
         int ya = (int)ceilf(top), yb = (int)floorf(y1);
-        for (int y = ya; y <= yb; y++)
-            for (int xx = xa; xx <= xb; xx++) plot(c, xx, y, &fill, 1.f);
+        for (int y = ya; y <= yb; y++) fill_run(c, y, xa, xb + 1, sr, sg, sb, as);
     }
     stroke(c, x - w * 0.5f, y0, x + w * 0.5f, y0, th);
     stroke(c, x - w * 0.5f, y1, x + w * 0.5f, y1, th);
@@ -689,11 +841,12 @@ static void fill_poly(canvas *c, const float *px, const float *py, int n, const 
         for (int i = 0; i < m; i++)
             for (int j = i + 1; j < m; j++)
                 if (xs[j] < xs[i]) { float tmp = xs[i]; xs[i] = xs[j]; xs[j] = tmp; }
+        unsigned as = (unsigned)(in->a * g_alpha * 255.f + 0.5f);
+        if (as > 255) as = 255;
+        unsigned sr = in->r8, sg = in->g8, sb = in->b8;
         for (int i = 0; i + 1 < m; i += 2) {
-            int x0 = (int)ceilf(xs[i] - 0.5f), x1 = (int)floorf(xs[i + 1] - 0.5f);
-            if (x0 < 0) x0 = 0;
-            if (x1 >= c->w) x1 = c->w - 1;
-            for (int x = x0; x <= x1; x++) plot(c, x, y, in, 1.f);
+            int x0 = (int)ceilf(xs[i] - 0.5f), x1 = (int)floorf(xs[i + 1] - 0.5f) + 1;
+            fill_run(c, y, x0, x1, sr, sg, sb, as);
         }
     }
 }
@@ -880,27 +1033,40 @@ static void heading_tape(canvas *c, int valid, float hdg, const char *value, flo
  * inner end pointing at the horizon, small numbers just outside the outer ends, and the fixed
  * waterline symbol (a circle on a line, with a tick above it) in the middle. */
 static void render(uint32_t *px, float pitch, float roll, int proj_idx, int angle, int span, int width, int opacity, int labels,
-                   int gauges, int batt, int thr, const tape_view *tv,
-                   int16_t *clear_x0, int16_t *clear_x1) {
+                   int gauges, int batt, int thr, const tape_view *tv, uint64_t *clear_bits) {
     canvas c = { px, CARD_W, CARD_H };
     /* Keep the reusable picture transparent without rewriting all 4 MB every frame: clear only
-     * the row spans the previous frame actually drew into this buffer. */
-    if (clear_x0 && clear_x1) {
+     * the 16-pixel blocks the previous frame actually touched in this buffer. */
+    if (clear_bits) {
         for (int y = 0; y < CARD_H; y++) {
-            int x0 = clear_x0[y], x1 = clear_x1[y];
-            if (x0 < 0) x0 = 0;
-            if (x1 > CARD_W) x1 = CARD_W;
-            if (x1 > x0)
-                memset(px + (size_t)y * (size_t)CARD_W + (size_t)x0, 0, (size_t)(x1 - x0) * 4u);
+            uint64_t bits = clear_bits[y];
+            while (bits) {
+                int b = __builtin_ctzll(bits);
+                uint64_t run = bits >> b;
+                int len = (run == ~0ULL) ? 64 : __builtin_ctzll(~run);
+                uint64_t mask = (len == 64) ? ~0ULL : ((1ULL << len) - 1ULL);
+                int x0 = b * 16, x1 = (b + len) * 16;
+                if (x1 > CARD_W) x1 = CARD_W;
+                if (x1 > x0)
+                    memset(px + (size_t)y * (size_t)CARD_W + (size_t)x0, 0, (size_t)(x1 - x0) * 4u);
+                bits &= ~(mask << b);
+            }
         }
     }
-    for (int y = 0; y < CARD_H; y++) { g_row_x0[y] = CARD_W; g_row_x1[y] = 0; }
+    memset(g_row_bits, 0, sizeof g_row_bits);
     g_alpha = (float)(opacity < 10 ? 10 : opacity > 100 ? 100 : opacity) / 100.f;
+    for (int i = 0; i < 256; i++) {
+        unsigned a = (unsigned)((float)i * g_alpha + 0.5f);
+        g_hud_cov[i] = (uint8_t)(a > 255u ? 255u : a);
+    }
     int tint = __atomic_load_n(&g_tint, __ATOMIC_RELAXED);
     if (tint < 0 || tint >= TINT_COUNT) tint = TINT_WHITE;
     HUD.r = (float)TINTS[tint].r / 255.f;
     HUD.g = (float)TINTS[tint].g / 255.f;
     HUD.b = (float)TINTS[tint].b / 255.f;
+    HUD.r8 = TINTS[tint].r;
+    HUD.g8 = TINTS[tint].g;
+    HUD.b8 = TINTS[tint].b;
     if (proj_idx < 0 || proj_idx >= PROJ_COUNT) proj_idx = PROJ_FALLBACK;
 
     const float k_rad = 0.01745329252f;
@@ -1024,12 +1190,7 @@ static void render(uint32_t *px, float pitch, float roll, int proj_idx, int angl
         gauge(&c, 60.f, gy0, gy1, batt, 0);
         gauge(&c, 898.f, gy0, gy1, thr, 1);
     }
-    if (clear_x0 && clear_x1) {
-        for (int y = 0; y < CARD_H; y++) {
-            clear_x0[y] = g_row_x0[y];
-            clear_x1[y] = g_row_x1[y];
-        }
-    }
+    if (clear_bits) memcpy(clear_bits, g_row_bits, sizeof g_row_bits);
 }
 
 /* ---- the overlay card (core.display's overlay file) ------------------------ */
@@ -1048,7 +1209,7 @@ static struct {
 } g_ov = { .lock_fd = -1, .fd = -1 };
 
 static uint32_t *g_frame;
-static int16_t g_frame_prev_x0[CARD_H], g_frame_prev_x1[CARD_H];
+static uint64_t g_frame_prev_bits[CARD_H];
 
 static void overlay_init_paths(void) {
     if (g_ov.path[0]) return;
@@ -1976,8 +2137,8 @@ static struct {
     uint8_t *va[DIRECT_BUFS];
     uint32_t stride, size;
     uint8_t *stage;
-    int16_t stage_x0[CARD_H], stage_x1[CARD_H];
-    int16_t prev_x0[DIRECT_BUFS][CARD_H], prev_x1[DIRECT_BUFS][CARD_H];
+    uint64_t stage_bits[CARD_H];
+    uint64_t prev_bits[DIRECT_BUFS][CARD_H];
     int busy[DIRECT_BUFS];
     uint32_t seq[DIRECT_BUFS], next_seq;
     hud_blend_t blend;
@@ -2097,7 +2258,7 @@ static void att_debug_shared(uint64_t period_us, uint64_t t_us, float *pitch, fl
 }
 
 static void hud_render_current(uint32_t *px, float pitch, float roll, uint64_t period_us, uint64_t t_us,
-                               int16_t *clear_x0, int16_t *clear_x1) {
+                               uint64_t *clear_bits) {
     tape_view tv;
     tape_at_shared(period_us, t_us, &tv);
     int src = __atomic_load_n(&g_source, __ATOMIC_RELAXED);
@@ -2109,7 +2270,7 @@ static void hud_render_current(uint32_t *px, float pitch, float roll, uint64_t p
            __atomic_load_n(&g_gauges, __ATOMIC_RELAXED), __atomic_load_n(&g_batt_pct, __ATOMIC_RELAXED),
            __atomic_load_n(&g_thr_pct, __ATOMIC_RELAXED) >= 0
                ? __atomic_load_n(&g_thr_pct, __ATOMIC_RELAXED) : rc_throttle(), &tv,
-           clear_x0, clear_x1);
+           clear_bits);
 }
 
 static int prop_is(const char *name, const char *want) {
@@ -2283,7 +2444,7 @@ static int direct_alloc(void) {
             return -1;
         }
         memset(va, 0, g_dir.size);          /* start fully transparent */
-        for (int y = 0; y < CARD_H; y++) { g_dir.prev_x0[i][y] = CARD_W; g_dir.prev_x1[i][y] = 0; }
+        memset(g_dir.prev_bits[i], 0, sizeof g_dir.prev_bits[i]);
         *(uint32_t *)((uint8_t *)f + DIRECT_FRM_FMT) = DIRECT_PIXFMT_ARGB8;
         *(uint32_t *)((uint8_t *)f + DIRECT_FRM_W) = CARD_W;
         *(uint32_t *)((uint8_t *)f + DIRECT_FRM_H) = CARD_H;
@@ -2387,8 +2548,7 @@ static int overlay_gate_begin(void) {
     if (overlay_begin() != 0) return -1;
     if (!g_frame) return -1;
     memset(g_frame, 0, (size_t)CARD_W * (size_t)CARD_H * 4u);
-    memset(g_frame_prev_x0, 0, sizeof g_frame_prev_x0);
-    memset(g_frame_prev_x1, 0, sizeof g_frame_prev_x1);
+    memset(g_frame_prev_bits, 0, sizeof g_frame_prev_bits);
     overlay_write(g_frame);             /* static transparent gate for overlay_shown() */
     return 0;
 }
@@ -2397,17 +2557,23 @@ static void direct_copy_frame(int slot) {
     const uint8_t *src = g_dir.stage;
     uint8_t *dst = g_dir.va[slot];
     for (int y = 0; y < CARD_H; y++) {
-        int nx0 = g_row_x0[y], nx1 = g_row_x1[y];
-        int px0 = g_dir.prev_x0[slot][y], px1 = g_dir.prev_x1[slot][y];
-        int x0 = nx0 < px0 ? nx0 : px0;
-        int x1 = nx1 > px1 ? nx1 : px1;
-        if (x1 > x0) {
-            memcpy(dst + (size_t)y * g_dir.stride + (size_t)x0 * 4u,
-                   src + (size_t)y * CARD_W * 4u + (size_t)x0 * 4u,
-                   (size_t)(x1 - x0) * 4u);
+        uint64_t nb = g_row_bits[y];
+        uint64_t bits = nb | g_dir.prev_bits[slot][y];
+        while (bits) {
+            int b = __builtin_ctzll(bits);
+            uint64_t run = bits >> b;
+            int len = (run == ~0ULL) ? 64 : __builtin_ctzll(~run);
+            uint64_t mask = (len == 64) ? ~0ULL : ((1ULL << len) - 1ULL);
+            int x0 = b * 16, x1 = (b + len) * 16;
+            if (x1 > CARD_W) x1 = CARD_W;
+            if (x1 > x0) {
+                memcpy(dst + (size_t)y * g_dir.stride + (size_t)x0 * 4u,
+                       src + (size_t)y * CARD_W * 4u + (size_t)x0 * 4u,
+                       (size_t)(x1 - x0) * 4u);
+            }
+            bits &= ~(mask << b);
         }
-        g_dir.prev_x0[slot][y] = (int16_t)nx0;
-        g_dir.prev_x1[slot][y] = (int16_t)nx1;
+        g_dir.prev_bits[slot][y] = nb;
     }
 }
 
@@ -2453,7 +2619,7 @@ static void *panel_thread(void *arg) {
         uint64_t period = __atomic_load_n(&g_panel_us, __ATOMIC_RELAXED);
         if (!att_at_shared(period, render_us, &pitch, &roll)) continue;
         hud_render_current((uint32_t *)g_dir.stage, pitch, roll, period, render_us,
-                           g_dir.stage_x0, g_dir.stage_x1);
+                           g_dir.stage_bits);
         direct_copy_frame(slot);
         *(uint64_t *)((uint8_t *)g_dir.desc[slot] + DIRECT_FRM_PTS) = render_us;
         if (g_dir.mem_sync)
@@ -2855,7 +3021,7 @@ static void *worker(void *arg) {
             }
             if (g_ov.map) {
                 hud_render_current(g_frame, pitch, roll, panel_us, render_us,
-                                   g_frame_prev_x0, g_frame_prev_x1);
+                                   g_frame_prev_bits);
                 overlay_write(g_frame);
                 __atomic_add_fetch(&g_render_count, 1, __ATOMIC_RELAXED);
             }
