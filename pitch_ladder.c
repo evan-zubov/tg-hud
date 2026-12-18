@@ -67,7 +67,7 @@ static char g_status_path[512];
 enum { SRC_AIRCRAFT, SRC_HEAD };
 
 /* The settings, written by tg_mod_changed (the loader's watcher thread), read by the worker. */
-static int g_enabled = 1, g_span = 30, g_width = 50, g_opacity = 70, g_gauges = 1, g_labels = 1, g_source = SRC_AIRCRAFT;
+static int g_enabled = 1, g_span = 30, g_width = 50, g_opacity = 100, g_gauges = 1, g_labels = 1, g_source = SRC_AIRCRAFT;
 static int g_flip_pitch = 0, g_flip_roll = 0, g_cam = 0, g_angle = 0;
 
 /* Same camera presets as Flight Path Vector: vertical FOV for the 16:9 live view. */
@@ -1103,7 +1103,7 @@ static void read_config(void) {
         if (width < 10) width = 10;
         if (width > 100) width = 100;
     }
-    int opacity = 70;
+    int opacity = 100;
     if (H->cfg_get(NULL, "opacity", v, sizeof v) > 0) {
         opacity = atoi(v);
         if (opacity < 10) opacity = 10;

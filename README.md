@@ -48,7 +48,7 @@ panel or another app's picture is shown.
 | `angle` | int | `0` | Camera uptilt in degrees (`-30…60`), Aircraft mode only. |
 | `span` | int | `30` | Degrees of pitch above/below the horizon to draw (`10…40`). |
 | `width` | int | `50` | Ladder width in % (`10…100`). |
-| `opacity` | int | `70` | Opacity in % (`10…100`). |
+| `opacity` | int | `100` | Opacity in % (`10…100`). |
 | `gauges` | bool | `true` | Battery and throttle bars. |
 | `labels` | bool | `true` | Degree labels on rungs. |
 | `flip_pitch` | bool | `false` | Invert pitch direction. |
