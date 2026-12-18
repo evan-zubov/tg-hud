@@ -4,7 +4,7 @@
     "overlay_w": 960,
     "overlay_h": 1080,
     "frame_ms": 16,
-    "min_cutoff": 1.0,
+    "min_cutoff": 0.6,
     "beta": 0.02,
     "d_cutoff": 1.0,
     "stale_ms": 700,
