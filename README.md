@@ -16,7 +16,7 @@ mods avoids colliding with the built-in `pitch_ladder` mod).
   degree labels outside, and the fixed flight-path/waterline symbol in the middle.
 - Adds F-16 style scrolling tapes: airspeed on the left, altitude on the right and heading
   across the top. Each tape has a sliding scale of ticks and numbers and a fixed pentagonal
-  pointer with a semi-transparent fill, the current value and a sharp tip pointing at the
+  pointer with a semi-transparent fill, the current number and a sharp tip pointing at the
   value on the scale. The pointers sit on the outer edge of the display (left for speed,
   right for altitude, above the scale for heading) while the ticks and numbers face inward;
   the altitude scale is mirrored top-to-bottom. Heading is labelled every 30 degrees, with
@@ -28,9 +28,9 @@ mods avoids colliding with the built-in `pitch_ladder` mod).
   digits. Place the source elements anywhere in Betaflight's OSD layout: the mod scans the
   whole canvas; moving the source elements away from the tapes avoids them showing through
   the HUD (the FC OSD is on the plane above and is still drawn by DJI).
-- Adds vertical bars in the bottom corners for battery (left, from pack voltage 2.5–4.2 V)
-  and throttle stick (right) as percentages, shifting from the selected colour to red as the
-  battery empties or the throttle nears full.
+- Adds vertical bars just below the speed and altitude pointers for battery/voltage (left,
+  from pack voltage 2.5–4.2 V) and throttle stick (right) as percentages, shifting from the
+  selected colour to red as the battery empties or the throttle nears full.
 - **Flight-OSD tint at plugin level:** the `color` setting selects `green` (`#38FF7A`),
   `orange` (`#FF9A28`) or `white` (DJI's white). The plugin applies it to its own HUD and
   interposes `EwLoadResource` to recolour DJI's original flight-controller OSD atlases

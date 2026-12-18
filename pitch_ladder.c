@@ -627,7 +627,7 @@ static void gauge(canvas *c, float x, float y0, float y1, int pct, int red_high)
     char text[8];
     snprintf(text, sizeof text, "%d%%", pct);
     const float lh = label_height();
-    label(c, &id, text, x, y0 - (lh * 0.5f + 8.f), 13.f, lh);
+    label(c, &id, text, x, y1 + (lh * 0.5f + 8.f), 13.f, lh);
 }
 
 /* ---- F-16 style scrolling tapes: speed, altitude, heading ------------------- */
@@ -760,8 +760,8 @@ static void format_alt_value(char *buf, size_t n, int32_t d100, int dec) {
  * side < 0: on the left, tip pointing right at the scale (airspeed);
  * side > 0: on the right, tip pointing left at the scale (altitude). */
 static void vpointer(canvas *c, int side, float line_x, float cy,
-                     const char *value, const char *unit, float lh) {
-    const float bh = 31.f, tip_len = 14.f, body_w = 88.f;
+                     const char *value, float lh) {
+    const float bh = 22.f, tip_len = 14.f, body_w = 88.f;
     float tip_x, shoulder_x, far_x;
     if (side < 0) {
         tip_x = line_x - 2.f;
@@ -779,14 +779,12 @@ static void vpointer(canvas *c, int side, float line_x, float cy,
     fill_poly(c, vx, vy, 5, &fill);
     poly_outline(c, vx, vy, 5, 2.7f);
     float bx = (shoulder_x + far_x) * 0.5f, maxw = body_w - 10.f;
-    float vy_text = (unit && unit[0]) ? cy - 7.f : cy;
-    text_center_fit(c, bx, vy_text, value, lh, maxw);
-    if (unit && unit[0]) text_center_fit(c, bx, cy + 19.f, unit, lh * 0.56f, maxw);
+    text_center_fit(c, bx, cy, value, lh, maxw);
 }
 
 static void vertical_tape(canvas *c, float digits_cx, float line_x, int pointer_side, int flip_y,
                           int valid, float value, const tape_scale *sc,
-                          const char *value_text, const char *unit, float lh) {
+                          const char *value_text, float lh) {
     const float cy = (float)CARD_H * 0.5f, half = 238.f;
     const float top = cy - half, bottom = cy + half;
     const float tick_dir = pointer_side < 0 ? 1.f : -1.f;   /* ticks and labels point inward */
@@ -820,28 +818,27 @@ static void vertical_tape(canvas *c, float digits_cx, float line_x, int pointer_
             stroke(c, line_x, y, line_x + tick_dir * (major ? 16.f : 8.f), y, major ? 2.5f : 2.1f);
         }
     }
-    vpointer(c, pointer_side, line_x, cy, value_text, unit, lh);
+    vpointer(c, pointer_side, line_x, cy, value_text, lh);
 }
 
 /* Fixed pentagon above the heading scale, tip pointing down at the current heading;
  * the ticks and numbers hang below the scale line, towards the middle of the HUD. */
-static void hpointer(canvas *c, float cx, float line_y, const char *value, const char *unit, float lh) {
-    float tip_y = line_y - 2.f, shoulder_y = line_y - 18.f, body_top = line_y - 74.f;
-    const float hw = 54.f;
+static void hpointer(canvas *c, float cx, float line_y, const char *value, float lh) {
+    float tip_y = line_y - 2.f, shoulder_y = line_y - 16.f, body_top = line_y - 56.f;
+    const float hw = 44.f;
     float vx[5] = { cx, cx + hw, cx + hw, cx - hw, cx - hw };
     float vy[5] = { tip_y, shoulder_y, body_top, body_top, shoulder_y };
     ink fill = HUD;
     fill.a = HUD.a * 0.30f;
     fill_poly(c, vx, vy, 5, &fill);
     poly_outline(c, vx, vy, 5, 2.7f);
-    float maxw = hw * 2.f - 16.f;
+    float maxw = hw * 2.f - 12.f;
     float body_mid = (body_top + shoulder_y) * 0.5f;
-    text_center_fit(c, cx, body_mid - 7.f, value, lh, maxw);
-    if (unit && unit[0]) text_center_fit(c, cx, body_mid + 18.f, unit, lh * 0.56f, maxw);
+    text_center_fit(c, cx, body_mid, value, lh, maxw);
 }
 
 static void heading_tape(canvas *c, int valid, float hdg, const char *value, float lh) {
-    const float cx = (float)CARD_W * 0.5f, line_y = 86.f, half_w = 260.f;
+    const float cx = (float)CARD_W * 0.5f, line_y = 106.f, half_w = 260.f;
     const float ppd = 5.0f, gh = lh * 0.80f;
     stroke(c, cx - half_w, line_y, cx + half_w, line_y, 2.5f);
     if (valid) {
@@ -875,7 +872,7 @@ static void heading_tape(canvas *c, int valid, float hdg, const char *value, flo
             stroke(c, x, line_y, x, line_y + (major ? 16.f : 9.f), major ? 2.5f : 2.1f);
         }
     }
-    hpointer(c, cx, line_y, value, "HDG", lh);
+    hpointer(c, cx, line_y, value, lh);
 }
 
 /* HUD style: thin white lines, rungs that reach towards the edges with a small tick at their
@@ -987,7 +984,7 @@ static void render(uint32_t *px, float pitch, float roll, int proj_idx, int angl
     speed_scale_for(spd_unit, &sc);
     if (spd_ok) snprintf(tape_text, sizeof tape_text, "%d", (int)lrintf(spd));
     vertical_tape(&c, 162.f, 120.f, -1, 0, spd_ok, spd, &sc,
-                  spd_ok ? tape_text : "---", spd_ok ? speed_unit_text(spd_unit) : "", lh);
+                  spd_ok ? tape_text : "---", lh);
 
     int alt_ok = tv && tv->alt_ok;
     int alt_dec = tv ? tv->alt_dec : 0;
@@ -996,7 +993,7 @@ static void render(uint32_t *px, float pitch, float roll, int proj_idx, int angl
     alt_scale_for(alt_unit, &sc);
     if (alt_ok) format_alt_value(tape_text, sizeof tape_text, (int32_t)lrintf(alt * 100.f), alt_dec);
     vertical_tape(&c, 784.f, 838.f, 1, 1, alt_ok, alt, &sc,
-                  alt_ok ? tape_text : "---", alt_ok ? alt_unit_text(alt_unit) : "", lh);
+                  alt_ok ? tape_text : "---", lh);
 
     int hdg_ok = tv && tv->hdg_ok;
     float hdg = tv ? tv->hdg : 0.f;
@@ -1007,11 +1004,11 @@ static void render(uint32_t *px, float pitch, float roll, int proj_idx, int angl
     }
     heading_tape(&c, hdg_ok, hdg, hdg_ok ? tape_text : "---", lh);
 
-    /* battery and throttle bars in the bottom corners, clear of the tape bands */
+    /* battery (voltage) and throttle bars sit just below the tape arrows, centred on them */
     if (gauges) {
-        const float gx = 54.f, gy0 = (float)CARD_H - 168.f, gy1 = (float)CARD_H - 36.f;
-        gauge(&c, gx, gy0, gy1, batt, 0);
-        gauge(&c, (float)CARD_W - gx, gy0, gy1, thr, 1);
+        const float gy0 = (float)CARD_H * 0.5f + 28.f, gy1 = gy0 + 132.f;
+        gauge(&c, 60.f, gy0, gy1, batt, 0);
+        gauge(&c, 898.f, gy0, gy1, thr, 1);
     }
 }
 
