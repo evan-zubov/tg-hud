@@ -746,28 +746,41 @@ static void format_alt_value(char *buf, size_t n, int32_t d100, int dec) {
     }
 }
 
-/* The fixed pentagonal pointer on the right of a vertical tape, pointing left at the scale. */
-static void vpointer(canvas *c, float tip_x, float shoulder_x, float far_x, float cy,
+/* The fixed pentagonal pointer on the outer edge of a vertical tape:
+ * side < 0: on the left, tip pointing right at the scale (airspeed);
+ * side > 0: on the right, tip pointing left at the scale (altitude). */
+static void vpointer(canvas *c, int side, float line_x, float cy,
                      const char *value, const char *unit, float lh) {
-    const float bh = 31.f;
+    const float bh = 31.f, tip_len = 14.f, body_w = 88.f;
+    float tip_x, shoulder_x, far_x;
+    if (side < 0) {
+        tip_x = line_x - 2.f;
+        shoulder_x = tip_x - tip_len;
+        far_x = shoulder_x - body_w;
+    } else {
+        tip_x = line_x + 2.f;
+        shoulder_x = tip_x + tip_len;
+        far_x = shoulder_x + body_w;
+    }
     float vx[5] = { tip_x, shoulder_x, far_x, far_x, shoulder_x };
     float vy[5] = { cy, cy - bh, cy - bh, cy + bh, cy + bh };
     ink fill = HUD;
     fill.a = HUD.a * 0.30f;
     fill_poly(c, vx, vy, 5, &fill);
     poly_outline(c, vx, vy, 5, 2.7f);
-    float bx = (shoulder_x + far_x) * 0.5f, maxw = (far_x - shoulder_x) - 10.f;
+    float bx = (shoulder_x + far_x) * 0.5f, maxw = body_w - 10.f;
     float vy_text = (unit && unit[0]) ? cy - 7.f : cy;
     text_center_fit(c, bx, vy_text, value, lh, maxw);
     if (unit && unit[0]) text_center_fit(c, bx, cy + 19.f, unit, lh * 0.56f, maxw);
 }
 
-static void vertical_tape(canvas *c, float digits_cx, float line_x, float far_x,
+static void vertical_tape(canvas *c, float digits_cx, float line_x, int pointer_side, int flip_y,
                           int valid, float value, const tape_scale *sc,
                           const char *value_text, const char *unit, float lh) {
     const float cy = (float)CARD_H * 0.5f, half = 238.f;
     const float top = cy - half, bottom = cy + half;
-    const float tip_x = line_x + 2.f, shoulder_x = line_x + 16.f;
+    const float tick_dir = pointer_side < 0 ? 1.f : -1.f;   /* ticks and labels point inward */
+    const float y_sign = flip_y ? 1.f : -1.f;
     stroke(c, line_x, top, line_x, bottom, 2.5f);
     if (valid) {
         const float ppu = sc->px_per_unit;
@@ -777,12 +790,12 @@ static void vertical_tape(canvas *c, float digits_cx, float line_x, float far_x,
         for (long i = i0; i <= i1; i++) {
             long t = i * (long)sc->minor_step;
             if (!sc->allow_negative && t < 0) continue;
-            float y = cy - ((float)t - value) * ppu;
+            float y = cy + y_sign * ((float)t - value) * ppu;
             if (y < top - 0.5f || y > bottom + 0.5f) continue;
             int is_label = (t % sc->label_step == 0);
             int is_major = (t % sc->major_step == 0);
             float len = is_label ? 16.f : is_major ? 11.f : 6.f;
-            stroke(c, line_x - len, y, line_x, y, is_label ? 2.5f : 2.1f);
+            stroke(c, line_x, y, line_x + tick_dir * len, y, is_label ? 2.5f : 2.1f);
             if (!is_label) continue;
             if (y < top + gh * 0.45f || y > bottom - gh * 0.45f) continue;
             char txt[24];
@@ -794,25 +807,27 @@ static void vertical_tape(canvas *c, float digits_cx, float line_x, float far_x,
             if (!i) continue;
             float y = cy + (float)i * 28.f;
             int major = (i % 4 == 0);
-            stroke(c, line_x - (major ? 16.f : 8.f), y, line_x, y, major ? 2.5f : 2.1f);
+            stroke(c, line_x, y, line_x + tick_dir * (major ? 16.f : 8.f), y, major ? 2.5f : 2.1f);
         }
     }
-    vpointer(c, tip_x, shoulder_x, far_x, cy, value_text, unit, lh);
+    vpointer(c, pointer_side, line_x, cy, value_text, unit, lh);
 }
 
-/* Fixed pentagon below the heading scale, tip pointing up at the current heading. */
+/* Fixed pentagon above the heading scale, tip pointing down at the current heading;
+ * the ticks and numbers hang below the scale line, towards the middle of the HUD. */
 static void hpointer(canvas *c, float cx, float line_y, const char *value, const char *unit, float lh) {
-    float tip_y = line_y + 2.f, body_top = line_y + 18.f, body_bottom = line_y + 74.f;
+    float tip_y = line_y - 2.f, shoulder_y = line_y - 18.f, body_top = line_y - 74.f;
     const float hw = 54.f;
     float vx[5] = { cx, cx + hw, cx + hw, cx - hw, cx - hw };
-    float vy[5] = { tip_y, body_top, body_bottom, body_bottom, body_top };
+    float vy[5] = { tip_y, shoulder_y, body_top, body_top, shoulder_y };
     ink fill = HUD;
     fill.a = HUD.a * 0.30f;
     fill_poly(c, vx, vy, 5, &fill);
     poly_outline(c, vx, vy, 5, 2.7f);
     float maxw = hw * 2.f - 16.f;
-    text_center_fit(c, cx, body_top + 17.f, value, lh, maxw);
-    if (unit && unit[0]) text_center_fit(c, cx, body_top + 43.f, unit, lh * 0.56f, maxw);
+    float body_mid = (body_top + shoulder_y) * 0.5f;
+    text_center_fit(c, cx, body_mid - 7.f, value, lh, maxw);
+    if (unit && unit[0]) text_center_fit(c, cx, body_mid + 18.f, unit, lh * 0.56f, maxw);
 }
 
 static void heading_tape(canvas *c, int valid, int hdg, const char *value, float lh) {
@@ -830,19 +845,19 @@ static void heading_tape(canvas *c, int valid, int hdg, const char *value, float
             int wrap = ((t % 360) + 360) % 360;
             int major = (wrap % 10 == 0);
             float len = major ? 16.f : 9.f;
-            stroke(c, x, line_y, x, line_y - len, major ? 2.5f : 2.1f);
+            stroke(c, x, line_y, x, line_y + len, major ? 2.5f : 2.1f);
             if (!major) continue;
             if (x < cx - half_w + gh * 0.2f || x > cx + half_w - gh * 0.2f) continue;
             char txt[8];
             snprintf(txt, sizeof txt, "%03d", wrap);
-            text_center(c, x, line_y - 40.f, txt, gh);
+            text_center(c, x, line_y + 40.f, txt, gh);
         }
     } else {
         for (int i = -5; i <= 5; i++) {
             if (!i) continue;
             float x = cx + (float)i * 42.f;
             int major = (i % 2 == 0);
-            stroke(c, x, line_y, x, line_y - (major ? 16.f : 9.f), major ? 2.5f : 2.1f);
+            stroke(c, x, line_y, x, line_y + (major ? 16.f : 9.f), major ? 2.5f : 2.1f);
         }
     }
     hpointer(c, cx, line_y, value, "HDG", lh);
@@ -956,7 +971,7 @@ static void render(uint32_t *px, float pitch, float roll, int proj_idx, int angl
     int spd_unit = __atomic_load_n(&g_speed_unit, __ATOMIC_RELAXED);
     speed_scale_for(spd_unit, &sc);
     if (spd_ok) snprintf(tape_text, sizeof tape_text, "%d", spd);
-    vertical_tape(&c, 58.f, 104.f, 206.f, spd_ok, (float)spd, &sc,
+    vertical_tape(&c, 162.f, 120.f, -1, 0, spd_ok, (float)spd, &sc,
                   spd_ok ? tape_text : "---", spd_ok ? speed_unit_text(spd_unit) : "", lh);
 
     int alt_ok = __atomic_load_n(&g_alt_valid, __ATOMIC_RELAXED);
@@ -965,7 +980,7 @@ static void render(uint32_t *px, float pitch, float roll, int proj_idx, int angl
     int alt_unit = __atomic_load_n(&g_alt_unit, __ATOMIC_RELAXED);
     alt_scale_for(alt_unit, &sc);
     if (alt_ok) format_alt_value(tape_text, sizeof tape_text, alt_d100, alt_dec);
-    vertical_tape(&c, 784.f, 838.f, 942.f, alt_ok, (float)alt_d100 / 100.f, &sc,
+    vertical_tape(&c, 784.f, 838.f, 1, 1, alt_ok, (float)alt_d100 / 100.f, &sc,
                   alt_ok ? tape_text : "---", alt_ok ? alt_unit_text(alt_unit) : "", lh);
 
     int hdg_ok = __atomic_load_n(&g_hdg_valid, __ATOMIC_RELAXED);
